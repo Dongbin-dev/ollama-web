@@ -2,13 +2,16 @@
 
 Chat with a local Ollama model that can use tools from MCP servers. Ships with:
 
-- `web` (`servers/web.py`): `web_search`, and `web_fetch` for pages and PDFs. Search uses DuckDuckGo, or
+- `web` (`servers/web.py`): `web_search`, and `web_fetch` for pages and PDFs. Search uses DuckDuckGo, and
+  Bing when DuckDuckGo blocks automated searches (its bot check, which can last hours) or finds nothing; or
   Ollama's web search API when `OLLAMA_API_KEY` is set (a free key from https://ollama.com/settings/keys;
   searches then go to ollama.com, and DuckDuckGo is the fallback). Put `export OLLAMA_API_KEY=...` in
   `~/.zshrc` to use it. When a site blocks simple readers with a bot check, or a page needs JavaScript,
   `web_fetch` opens it in a real browser out of sight: Google Chrome if installed, else Playwright's
   Chromium (`.venv/bin/playwright install chromium`, ~200 MB), with a fresh profile each time, so none
-  of your logins or cookies. Some bot checks still refuse it.
+  of your logins or cookies. Some bot checks still refuse it. If neither browser starts, later pages don't
+  try again (each try can take 30 s) until ollama-web starts again. Addresses as browsers show them, with
+  spaces or Chinese in them, work too.
 - `github` (`servers/github.py`): read-only pull requests through the GitHub CLI and your own sign-in
   (`gh auth login` once): list (in a repo, or yours anywhere with `@me`), view with reviews and comments,
   diff, and CI checks. It can't change anything: it only runs `gh pr list/view/diff/checks` and
@@ -23,9 +26,12 @@ Chat with a local Ollama model that can use tools from MCP servers. Ships with:
   pictures again. An SVG counts as a picture there; `read_file` still reads an SVG's text. They can't reach anything else (symlinks included), never write inside `.git`, and never show or write secret files (`.env`, `*.pem`, `.npmrc`, ...,
   in any letter case). `run_command` runs a shell command in a folder under ROOT with your terminal's
   environment (`"inheritEnv": true`) and a timeout (default 120s, max 600s); its output shows as it runs,
-  and Ctrl-C or quitting stops it. Every write shows you the diff, and every command its text, and asks
-  `Allow? [y/N]` (MCP elicitation). Each write first saves what it replaces in `~/.ollama_web/undo`, so
-  `/undo` can put it back. The model keeps its temporary files (test scripts, screenshots, logs) in `scratch/`
+  and Ctrl-C or quitting stops it. `read_file` shows each line as its number, `→`, then the line. If the
+  text `edit_file` should replace has the wrong indentation, off by the same amount on every line (models
+  often count the number column into it), it still matches the one place where it is, and the new text is
+  shifted the same way; otherwise the error shows the file's closest lines. Every write shows you the diff,
+  and every command its text, and asks `Allow? [y/N]` (MCP elicitation). Each write first saves what it
+  replaces in `~/.ollama_web/undo`, so `/undo` can put it back. The model keeps its temporary files (test scripts, screenshots, logs) in `scratch/`
   here instead of in your projects; files there older than 7 days are deleted when the server starts.
 
 `--yes` skips those questions (they're still printed), except for commands that look destructive or could

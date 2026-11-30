@@ -69,6 +69,8 @@ MAX_ENTRIES = 300
 MAX_LINE_CHARS = 300
 MAX_READ_LINES = 400
 MAX_READ_CHARS = 16000
+READ_MARK = "→"  # read_file shows each line as its number, this, then the line
+READ_NUMBER = re.compile(rf"^ *\d+{READ_MARK}")  # that start of a line, if a model copies it into old_text
 MAX_DIFF_LINES = 150  # shown to the user when asking to approve a write
 # Generated or vendored folders, skipped when searching outside git (git already skips untracked output).
 SKIP_DIRS = {
@@ -166,8 +168,9 @@ mcp = MCPServer(
         f"You can read files under {ROOT} with list_dir, find_files, grep, read_file (text and PDF) and "
         f"read_image (to look at pictures and screenshots); paths are relative to it. Searching all of it is "
         f"slow, so pass a project folder as path. Top-level folders: {', '.join(_top_folders())}.{_read_only_note} "
-        f"Change files only when the user asks: read the file first, prefer edit_file with exact current text, "
-        f"and use write_file for new files. For git history use the git tool (status, log, diff, show, blame; "
+        f"Change files only when the user asks: read the file first, prefer edit_file with exact current text "
+        f"(read_file shows each line as its number, →, then the line: copy only what follows the →), and use "
+        f"write_file for new files. For git history use the git tool (status, log, diff, show, blame; "
         f"no approval needed). run_command runs other shell commands (tests, builds) in a folder under {ROOT}. "
         f"The user approves every change and command. Pass file names as you have them: names that differ only "
         f"in spacing, case or a missing extension still match (macOS screenshot names contain a special space), "
@@ -517,7 +520,9 @@ def read_file(
     with open(p, errors="replace") if lines is None else contextlib.nullcontext(lines) as f:
         for total, text in enumerate(f, 1):
             if start <= total < start + limit and chars < MAX_READ_CHARS:
-                line = f"{total:>5}  {text.rstrip()[:1000]}"
+                # An arrow, not spaces, after the number: models counted 2 spaces of gap into the indentation
+                # of edit_file's old_text (75 of 95 failed edits in real chats).
+                line = f"{total:>5}{READ_MARK}{text.rstrip()[:1000]}"
                 shown.append(line)
                 chars += len(line)
     if not shown:
@@ -597,12 +602,137 @@ class Change:
     path: Path
     old: str | None  # None when the file doesn't exist yet
     new: str
+    note: str = ""  # for the model, e.g. that its old_text matched only with the file's own indentation
 
 
-def _change(p, old, new):
+def _change(p, old, new, note=""):
     if old == new:
         raise ToolError(f"No change needed: {_rel(p)} already has this content.")
-    return Change(p, old, new)
+    return Change(p, old, new, note)
+
+
+def _line_spans(text):
+    """Where each line of text starts and ends, without its line break (\\n or \\r\\n)."""
+    spans, pos = [], 0
+    for line in text.split("\n"):
+        end = pos + len(line)
+        spans.append((pos, end - 1 if line.endswith("\r") else end))
+        pos = end + 1
+    return spans
+
+
+def _indent(line):
+    return line[:len(line) - len(line.lstrip(" \t"))]
+
+
+def _shift(want, have, repl):
+    """new_text's lines (repl) indented as the file's: (lines, how), if old_text's lines (want) are all off from
+    the file's (have) by the same indentation; else why not, as text.
+
+    Its first line may start inside its indentation, as an exact old_text may: then new_text's first line, if
+    it has the same indentation, gets the file's."""
+    pairs = [(_indent(w), _indent(h)) for w, h in zip(want, have) if w.strip()]
+    body = pairs[1:] if want[0].strip() and len(pairs) > 1 else pairs
+    if all(w.endswith(h) for w, h in body) and len({w[:len(w) - len(h)] for w, h in body}) == 1:
+        cut, add = body[0][0][:len(body[0][0]) - len(body[0][1])], ""  # old_text indented more than the file
+    elif all(h.endswith(w) for w, h in body) and len({h[:len(h) - len(w)] for w, h in body}) == 1:
+        cut, add = "", body[0][1][:len(body[0][1]) - len(body[0][0])]  # less
+    else:
+        return "its lines' indentation differs from the file's by different amounts (or tabs for spaces)"
+    w0, h0 = pairs[0]
+    first_apart = body is not pairs and (cut + h0 != w0 if cut else add + w0 != h0)
+    if first_apart and not h0.endswith(w0):  # not just started inside its indentation: off by another amount
+        return "its first line's indentation differs from the file's by another amount than the other lines'"
+    size = lambda s: f"{len(s)} space{'s' if len(s) > 1 else ''}" if set(s) == {" "} else "some indentation"
+    lines = []
+    for k, line in enumerate(repl):
+        if not line.strip():
+            lines.append("")
+        elif k == 0 and first_apart:
+            if _indent(line) != w0:
+                return "its first line starts inside the file's indentation, and new_text's first line doesn't match it"
+            lines.append(h0 + line.lstrip(" \t"))
+        elif not line.startswith(cut):
+            return (f"its lines have {size(cut)} more indentation than the file's, but new_text's lines don't all "
+                    f"have them, so where they go is unclear")
+        else:
+            lines.append(add + line[len(cut):])
+    how = (f"old_text had {size(cut)} more on each line" if cut else f"old_text had {size(add)} less on each line"
+           if add else "its first line's indentation differed" if first_apart else "")
+    return lines, how
+
+
+def _closest(lines, keys, at=None):
+    """The lines of the file (lines) most like old_text's (keys: its lines, stripped), numbered as read_file shows
+    them, for an error message; at: where they start, if known."""
+    stripped = [line.strip() for line in lines]
+    if at is None and len(lines) * len(keys) > 3_000_000:  # a huge file: comparing would take seconds
+        return "read_file to get the exact current text."
+    if at is None:
+        # Lines of old_text found in a stretch of the file, twice when in the same place (a line added or left out
+        # in old_text moves the rest). Not "}", "" and the like, which are everywhere.
+        wanted = {k for k in keys if len(k) > 2}
+        score = lambda i: sum((s in wanted) + 2 * (s == k and s in wanted) for s, k in zip(stripped[i:i + len(keys)], keys))
+        scores = [score(i) for i in range(max(1, len(lines) - len(keys) + 1))]
+        at = scores.index(max(scores))
+        if not scores[at]:  # no line is the same: the one most like old_text's first real line
+            first = next((k for k in keys if len(k) > 2), "")
+            close = difflib.get_close_matches(first, stripped, n=1, cutoff=0.6) if first else []
+            if not close:
+                return "read_file to get the exact current text."
+            at = max(0, stripped.index(close[0]) - keys.index(first))
+    shown = lines[at:at + min(len(keys) + 2, 40)]
+    numbered = "\n".join(f"{at + k + 1:>5}{READ_MARK}{line}" for k, line in enumerate(shown))
+    return (f"The closest lines, {at + 1}-{at + len(shown)} (old_text is the text after each {READ_MARK}, exactly):\n"
+            + numbered[:3000])
+
+
+def _loose_edit(p, old, old_text, new_text, replace_all=False):
+    """An edit whose old_text isn't in the file as it is, as (start, end, replacement, note) in old.
+
+    Models often get old_text's indentation wrong by the same amount on every line (e.g. counting read_file's
+    number column into it). If its lines are in the file once, indentation apart, and all off by the same
+    indentation, new_text is shifted by it too, so the edit lands as meant; the user still sees the exact diff.
+    Otherwise a ToolError shows the file's closest lines, to copy exactly."""
+    rel = _rel(p)
+    want = old_text.replace("\r\n", "\n").split("\n")
+    repl = new_text.replace("\r\n", "\n").split("\n")
+    numbered = all(READ_NUMBER.match(w) for w in want if w.strip())  # read_file's numbers copied in too
+    if numbered:
+        want, repl = [READ_NUMBER.sub("", w) for w in want], [READ_NUMBER.sub("", r) for r in repl]
+    through_break = len(want) > 1 and not want[-1]  # old_text ends with a line break
+    if through_break:
+        want = want[:-1]
+    keys = [w.strip() for w in want]
+    spans = _line_spans(old)
+    lines = [old[s:e] for s, e in spans]
+    if not any(keys):
+        raise ToolError(f"old_text not found in {rel}; it is only blank lines")
+    stripped = [line.strip() for line in lines]
+    n = len(keys)
+    places = [i for i in range(len(lines) - n + 1) if stripped[i] == keys[0] and stripped[i:i + n] == keys]
+    if len(places) > 1:
+        fix = "for replace_all, give old_text exactly as in the file" if replace_all else "include more lines around it"
+        raise ToolError(f"old_text not found in {rel} as it is; with other indentation it appears {len(places)} "
+                        f"times: {fix}")
+    if not places:
+        raise ToolError(f"old_text not found in {rel}. {_closest(lines, keys)}")
+    i = places[0]
+    shifted = _shift(want, lines[i:i + n], repl)
+    if isinstance(shifted, str):
+        raise ToolError(f"old_text not found in {rel} as it is: {shifted}. {_closest(lines, keys, at=i)}")
+    replacement, how = shifted
+    start, end = spans[i][0], spans[i + n - 1][1]
+    if through_break:
+        end = spans[i + n][0] if i + n < len(spans) else len(old)
+    if how:
+        note = (f"[old_text matched only with the file's own indentation ({how}), so new_text was indented the "
+                f"same way. read_file's line numbers and {READ_MARK} aren't part of the file.]")
+    elif numbered:
+        note = "[old_text had read_file's line numbers in it, which aren't part of the file: they were left out.]"
+    else:
+        note = "[old_text matched once spaces at the ends of lines were ignored.]"
+    return start, end, ("\r\n" if "\r\n" in old else "\n").join(replacement), note
 
 
 def _plan_edit(path: str, old_text: str, new_text: str, replace_all: bool = False) -> Change:
@@ -617,7 +747,8 @@ def _plan_edit(path: str, old_text: str, new_text: str, replace_all: bool = Fals
         old_text, new_text = old_text.replace("\n", "\r\n"), new_text.replace("\n", "\r\n")
     count = old.count(old_text)
     if count == 0:
-        raise ToolError(f"old_text not found in {_rel(p)}; read_file to get the exact current text")
+        start, end, replacement, note = _loose_edit(p, old, old_text, new_text, replace_all)
+        return _change(p, old, old[:start] + replacement + old[end:], note)
     if count > 1 and not replace_all:
         raise ToolError(f"old_text appears {count} times in {_rel(p)}; include more surrounding lines")
     return _change(p, old, old.replace(old_text, new_text, -1 if replace_all else 1))
@@ -685,13 +816,15 @@ def _apply(change, approval):
     if change.old is None:
         return summary
     # The applied diff lets the model check what actually changed instead of assuming its edit landed.
-    return f"{summary} Applied diff:\n{_diff(rel, change.old, change.new)}"
+    note = f" {change.note}" if change.note else ""
+    return f"{summary}{note} Applied diff:\n{_diff(rel, change.old, change.new)}"
 
 
 @mcp.tool(structured_output=False, annotations=WRITES)
 def edit_file(
     path: Annotated[str, Field(description="File relative to the code root")],
-    old_text: Annotated[str, Field(description="Exact current text to replace, including indentation")],
+    old_text: Annotated[str, Field(description="Exact current text to replace, including indentation (not "
+                                               "read_file's line numbers)")],
     new_text: Annotated[str, Field(description="Replacement text")],
     change: Annotated[Change, Resolve(_plan_edit)],
     approval: Annotated[ElicitationResult[Approval], Resolve(_ask_edit)],

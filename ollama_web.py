@@ -1218,6 +1218,8 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
                     args = json.loads(args or "{}")
                 except ValueError:  # the model wrote broken JSON: tell it, so it can try again
                     results[i] = ("Error: the tool arguments weren't valid JSON", [])
+            if i not in results and not isinstance(args, dict):
+                results[i] = ("Error: the tool arguments must be a JSON object, with a name for each value", [])
             shown = json.dumps(args, ensure_ascii=False)
             shown = shown if len(shown) <= 300 else shown[:300] + "…"  # e.g. a whole file for write_file
             print(f"{DIM}{prefix}[{visible(fn['name'])}] {visible(shown)}{RESET}")
@@ -1227,7 +1229,12 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             # Local tools (ollama-web's own, e.g. update_plan) run here, before the MCP hub runs the rest.
             for i in pending:
                 if calls[i][0] in local_tools:
-                    result = local_tools[calls[i][0]](calls[i][1])
+                    try:
+                        result = local_tools[calls[i][0]](calls[i][1])
+                    except OllamaError:  # ask_helper's model failed: so would the next step of this answer
+                        raise
+                    except Exception as e:  # e.g. a picture cut off mid-download: the model is told, the answer goes on
+                        result = f"Error: {calls[i][0]} failed: {describe(e)}"
                     results[i] = result if isinstance(result, tuple) else (result, [])
             pending = [i for i in pending if i not in results]
         for i, result in zip(pending, hub.call_tools([calls[i] for i in pending])):
@@ -1716,9 +1723,9 @@ class Chat:
         message = user_message(text, self.cfg.vision, piped)
         if self.pending_notes:
             message["content"] = "\n".join(self.pending_notes) + "\n\n" + message["content"]
+        self.title = self.title or text or piped.strip()  # before _answer saves the chat the first time
         stats = self._answer(message)
         self.pending_notes = []
-        self.title = self.title or text or piped.strip()
         return stats
 
     def _answer(self, message, tools_off=False):
@@ -1994,13 +2001,13 @@ class Chat:
         print(f"{DIM}[Claude Code: {result.turns} turn{'s' if result.turns != 1 else ''}, {result.seconds:.0f}s, "
               f"${result.cost_usd:.2f}{problem}]{RESET}")
         asked = f"{CLAUDE_ASKED}{arg}]"
+        self.title = self.title or asked  # before the chat is saved
         if len(result.answer) <= CLAUDE_SHORT:  # short: shown as it is
             printer = MarkdownPrinter(self.markdown)
             printer.write(result.answer or "(no answer)")
             printer.finish()
             print("\n")
             self.messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": result.answer}]
-            self.title = self.title or asked
             self.save()
             return None
         message = {"role": "user", "content": f"{asked}{CLAUDE_ANSWER}{cut_middle(result.answer, MAX_ATTACH_CHARS)}"
@@ -2012,7 +2019,6 @@ class Chat:
             stats = self._answer(message, tools_off=True)
         finally:
             self.cfg.think, self.auto_think = think, auto
-        self.title = self.title or asked
         return stats
 
     def last_claude_answer(self):

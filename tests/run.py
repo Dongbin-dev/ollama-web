@@ -465,6 +465,45 @@ def code_server_git_names_crlf():
 
 
 @test
+def edit_file_forgives_indentation():
+    # read_file showed "    2      if x:": models counted the 2-space gap after the number into old_text's
+    # indentation (75 of 95 failed edits in real chats). Now an arrow follows the number, and old_text that is off
+    # by the same indentation on every line still matches, with new_text shifted the same way.
+    import types
+    root = fresh_dir("indent")
+    src = "def f(x):\n    if x:\n        return 1\n    return 2\n\n\nclass A:\n    def g(self):\n        return 2\n"
+    (root / "a.py").write_text(src)
+    (root / "crlf.py").write_bytes(src.replace("\n", "\r\n").encode())
+    c = code_server(root)
+    check(c.read_file("a.py").splitlines()[2] == "    2→    if x:", f"read_file's lines: {c.read_file('a.py')!r}")
+    want = src.replace("    if x:\n        return 1", "    if x > 0:\n        return 10")
+    for old, new, what in [
+            ("      if x:\n          return 1", "      if x > 0:\n          return 10", "2 spaces too deep"),
+            ("if x:\n    return 1", "if x > 0:\n    return 10", "4 too shallow"),
+            ("if x:\n          return 1\n", "if x > 0:\n          return 10\n", "first line from its text, then 2 deep"),
+            ("      if x:\n          return 1  ", "      if x > 0:\n          return 10", "and spaces at the end"),
+            ("    2→    if x:\n    3→        return 1", "    2→    if x > 0:\n    3→        return 10", "numbers")]:
+        change = c._plan_edit("a.py", old, new)
+        check(change.new == want and change.note.startswith("[old_text"), f"{what}: {change.new!r} {change.note!r}")
+    change = c._plan_edit("crlf.py", "      if x:\n          return 1", "      if x > 0:\n          return 10")
+    check(change.new == want.replace("\n", "\r\n"), f"a CRLF file keeps CRLF: {change.new!r}")
+    for old, new, expect in [
+            ("          return 2", "          return 3", "appears 2 times"),
+            ("      if x:\n           return 1", "      if x > 0:\n           return 10", "by another amount"),
+            ("      if x:\n          return 1", "if x > 0:\n    return 10", "where they go is unclear"),
+            ("    if x:\n        return 11", "x", "The closest lines, 2-5")]:
+        try:
+            c._plan_edit("a.py", old, new)
+            raise AssertionError(f"{expect}: no error")
+        except c.ToolError as e:
+            check(expect in str(e) and ("    2→    if x:" in str(e) or "times" in str(e)), f"{expect}: {e}")
+    approve = types.SimpleNamespace(action="accept", data=types.SimpleNamespace(approve=True))
+    result = c._apply(c._plan_edit("a.py", "      if x:", "      if x > 0:"), approve)
+    check("own indentation (old_text had 2 spaces more on each line)" in result
+          and (root / "a.py").read_text().startswith("def f(x):\n    if x > 0:\n"), f"the model is told: {result}")
+
+
+@test
 def web_extraction():
     import web
     parser = web._TextExtractor()
@@ -503,6 +542,102 @@ def web_browser_fallback():
         web.page_text, web.browser_html = old
     check(web.is_bot_check("<title>Just a moment...</title>") and not web.is_bot_check("<title>Downloads</title>"),
           "bot-check pages are recognized by their title")
+
+
+@test
+def web_search_falls_back_to_bing():
+    # DuckDuckGo's bot check blocked 8 of 70 searches in real chats (and every search on 2026-11-30); Bing answered.
+    import base64, contextlib, html, io, web
+    target = base64.urlsafe_b64encode(b"https://docs.python.org/3/x.html").decode().rstrip("=")
+    link = html.escape(f"https://www.bing.com/ck/a?!&&p=1f&u=a1{target}&ntb=1")
+    bing = (f'<ol id="b_results"><li class="b_algo"><h2><a href="{link}">Coroutines &amp; tasks</a></h2><div '
+            'class="b_caption"><p class="b_lineclamp2">1 day ago · How to <strong>time out</strong> …<a href="#">Read '
+            'more</a></p></div></li><li class="b_ad"><h2><a href="https://ad.example/">An ad</a></h2><p>Buy</p></li>'
+            '<li class="b_algo"><h2><a href="https://example.com/b">Second</a></h2><p>Its text</p></li></ol>')
+    pages = {"ddg": '<div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div>', "bing": bing}
+    old = web.http_get
+    web.http_get = lambda url, data=None, timeout=20: pages["ddg" if "duckduckgo" in url else "bing"]
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):  # its note for logs/web.log
+            out = web.web_search("asyncio timeout")
+        check(out == "1. Coroutines & tasks\nhttps://docs.python.org/3/x.html\n1 day ago · How to time out …\n\n"
+                     "2. Second\nhttps://example.com/b\nIts text", f"Bing's results, its own links decoded: {out!r}")
+        pages["bing"] = "<html><body>No results</body></html>"
+        try:
+            web.web_search("asyncio timeout")
+            raise AssertionError("no error when both fail")
+        except web.ToolError as e:
+            check("DuckDuckGo is blocking" in str(e) and "Bing found nothing" in str(e), f"says both: {e}")
+        pages["ddg"] = '<a class="result__a" href="https://ddg.example/r">From DuckDuckGo</a>'
+        check("From DuckDuckGo" in web.web_search("x"), "DuckDuckGo first when it answers")
+    finally:
+        web.http_get = old
+
+
+@test
+def web_addresses_with_spaces_and_other_letters():
+    # Python's HTTP client refused them (UnicodeEncodeError, InvalidURL), and the model got "Error executing tool".
+    import pictures, web
+    from servers.net import ascii_url
+    check(ascii_url("https://zh.wikipedia.org/wiki/中文 页") == "https://zh.wikipedia.org/wiki/%E4%B8%AD%E6%96%87%20%E9%A1%B5"
+          and ascii_url("https://bücher.de/x?q=a b") == "https://xn--bcher-kva.de/x?q=a%20b"
+          and ascii_url("https://example.com/%E4?a=[1]&b=2") == "https://example.com/%E4?a=[1]&b=2",
+          "encoded as browsers do; a valid address stays as it is")
+    site = fresh_dir("site")
+    (site / "中文 page.html").write_text("<p>hello 中文</p>")
+    (site / "a b.png").write_bytes(png(20, 10))
+    server = WebServer(site)
+    try:
+        check(web.web_fetch(f"{server.url}/中文 page.html") == "hello 中文", "web_fetch")
+        body, ext, _ = pictures.download(f"{server.url}/a b.png")
+        check(body == png(20, 10) and ext == ".png", "show_web_picture's download")
+        try:
+            web.web_fetch("https://a..b例/x")
+            raise AssertionError("no error for a name with no ASCII form")
+        except web.ToolError as e:
+            check("isn't a domain name" in str(e), str(e))
+    finally:
+        server.close()
+
+
+@test
+def a_browser_that_cant_start_isnt_tried_again():
+    # Chrome timed out starting (30 s) for each page that needed it, in real chats.
+    import types, web
+    launches = []
+
+    class FakeError(Exception):
+        pass
+
+    class Chromium:
+        def launch(self, channel=None, **options):
+            launches.append(channel)
+            raise FakeError("BrowserType.launch: Timeout 30000ms exceeded.")
+
+    class Playwright:
+        chromium = Chromium()
+        __enter__ = lambda self: self
+        __exit__ = lambda self, *exc: False
+
+    fake = types.ModuleType("playwright.sync_api")
+    fake.Error, fake.sync_playwright = FakeError, Playwright
+    saved = {name: sys.modules.get(name) for name in ("playwright", "playwright.sync_api")}
+    sys.modules.update({"playwright": types.ModuleType("playwright"), "playwright.sync_api": fake})
+    try:
+        for _ in range(2):
+            try:
+                web.browser_html("https://example.com")
+                raise AssertionError("a browser started")
+            except web.ToolError as e:
+                check("Google Chrome: Timeout 30000ms exceeded" in str(e), str(e))
+        check(launches == ["chrome", None], f"tried once, not again: {launches}")
+    finally:
+        web._no_browser = ""
+        for name, module in saved.items():
+            if module:
+                sys.modules[name] = module
+            else:
+                sys.modules.pop(name, None)
 
 
 @test
@@ -878,6 +1013,22 @@ def claude_bridge():
     _, out = session(data, [STARTUP, ("/claude tooly task\r", 3), BYE], "--config", str(mcp_config(data)), "--yes")
     check("REWRITE OK" in out and "should-not-run" not in out.split("REWRITE OK")[0].split("[run_command]")[-1:][0]
           and "│ should-not-run" not in out, "a tool call while rewriting Claude's answer is refused, not run")
+
+
+@test
+def a_new_chat_is_saved_with_its_title():
+    # The title was set after the first save, so a chat of one question or task (11 of 31 real chats) had none
+    # in /resume.
+    titles = lambda data: [json.loads(p.read_text())["title"] for p in (data / "chats").glob("*.json")]
+    data = fresh_dir("title")
+    code, out = one_shot(data, "--config", str(no_servers(data)), "hello there")
+    check(code == 0 and titles(data) == ["hello there"], f"one-shot: {titles(data)}")
+    data = fresh_dir("title-chat")
+    session(data, [STARTUP, ("what is up\r", 2), BYE], "--config", str(no_servers(data)))
+    check(titles(data) == ["what is up"], f"one question, then /bye: {titles(data)}")
+    data = fresh_dir("title-claude")
+    session(data, [STARTUP, ("/claude fix the bug\r", 2.5), BYE], "--config", str(no_servers(data)))
+    check(titles(data) == ["[I asked Claude Code: fix the bug]"], f"a long /claude answer, rewritten: {titles(data)}")
 
 
 @test
@@ -1289,6 +1440,42 @@ def update_plan_tool():
           f"a step can't send escape sequences to the terminal: {shown.getvalue()!r}")
 
 
+@test
+def a_failing_built_in_tool_doesnt_end_the_answer():
+    # An exception in one of ollama-web's own tools (e.g. a picture cut off mid-download) ended the whole answer;
+    # now the model is told and goes on. Arguments that aren't an object never reach the tool.
+    import contextlib, http.client, io, types
+    import ollama_web as o
+    asked = []
+
+    def fake_stream(cfg, messages):
+        asked.append(list(messages))
+        calls = [{"function": {"name": "t", "arguments": {}}}, {"function": {"name": "t", "arguments": "[1, 2]"}}]
+        message = {"role": "assistant", "content": "DONE"} if messages[-1]["role"] == "tool" else \
+            {"role": "assistant", "content": "", "tool_calls": calls}
+        yield {"message": message, "done": True, "prompt_eval_count": 10, "eval_count": 1}
+
+    def broken(args):
+        raise http.client.IncompleteRead(b"half", 100)
+
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), call_tools=lambda calls: [])
+    cfg = o.ModelConfig("fake", [], False, True, "30m", 131072)
+    run = lambda tool: o.answer(hub, cfg, [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}],
+                                False, local_tools={"t": tool})
+    real, o.chat_stream = o.chat_stream, fake_stream
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            stats = run(broken)
+            results = [m["content"] for m in asked[-1] if m["role"] == "tool"]
+            try:
+                run(lambda args: (_ for _ in ()).throw(o.OllamaError("the helper's model stopped")))
+                raise AssertionError("Ollama's own failure didn't end the answer")
+            except o.OllamaError:
+                pass
+    finally:
+        o.chat_stream = real
+    check(stats["answer"] == "DONE" and len(results) == 2 and results[0].startswith("Error: t failed: IncompleteRead")
+          and "must be a JSON object" in results[1], f"the model is told, and the answer goes on: {results}")
 
 
 @test

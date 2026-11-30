@@ -7,6 +7,7 @@ SVG), so it sees what the user sees.
 """
 
 import datetime
+import http.client
 import os
 import re
 import shutil
@@ -19,11 +20,12 @@ import xml.etree.ElementTree as ElementTree
 from html.parser import HTMLParser
 from pathlib import Path
 
+from servers.net import UA, ascii_url
+
 MAX_SVG_CHARS = 200_000
 MAX_DOWNLOAD_BYTES = 20_000_000
 MAX_PAGE_PICTURES = 15  # a web page's pictures listed for the model to pick from
 MIN_PAGE_PICTURE = 48  # pictures a page says are narrower or lower than this (px) are icons, left out
-UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
 # Kinds both the model (through macOS sips) and Emacs can show; sites that could send AVIF send one of these.
 ACCEPT = "image/png,image/jpeg,image/webp,image/gif,image/svg+xml;q=0.9,text/html;q=0.8,*/*;q=0.5"
 TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
@@ -154,16 +156,19 @@ def download(url):
         if not re.match(r"[\w-]+(\.[\w-]+)+(/|$)", url):
             raise ValueError("give a web address (http:// or https://)")
         url = "https://" + url
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": ACCEPT})
     try:
+        req = urllib.request.Request(ascii_url(url), headers={"User-Agent": UA, "Accept": ACCEPT})
         with urllib.request.urlopen(req, timeout=30) as resp:
             body = resp.read(MAX_DOWNLOAD_BYTES + 1)
             kind, charset = resp.headers.get_content_type(), resp.headers.get_content_charset() or "utf-8"
             url = resp.geturl()  # after redirects, so a page's relative picture addresses resolve
     except urllib.error.HTTPError as e:
+        e.close()
         raise ValueError(f"{url}: HTTP {e.code} {e.reason}") from e
-    except OSError as e:  # URLError, timeouts
+    except (OSError, ValueError) as e:  # URLError, timeouts, an address HTTP can't carry
         raise ValueError(f"{url}: {getattr(e, 'reason', e)}") from e
+    except http.client.HTTPException as e:  # e.g. the picture cut off midway
+        raise ValueError(f"{url}: {type(e).__name__}: {e}") from e
     if len(body) > MAX_DOWNLOAD_BYTES:
         raise ValueError(f"{url}: over {MAX_DOWNLOAD_BYTES // 1_000_000} MB")
     ext = TYPES.get(kind) or next((e for sig, e in SIGNATURES.items() if body.startswith(sig)), None)

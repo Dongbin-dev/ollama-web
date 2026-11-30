@@ -1,12 +1,15 @@
 """MCP server that gives a model web access: web_search and web_fetch (web pages and PDFs).
 
 web_search uses Ollama's web search API when OLLAMA_API_KEY is set (a free key from
-https://ollama.com/settings/keys; queries then go to ollama.com), and DuckDuckGo otherwise or if that fails.
+https://ollama.com/settings/keys; queries then go to ollama.com), and DuckDuckGo otherwise or if that fails; Bing
+when DuckDuckGo blocks automated searches (a bot check) or finds nothing.
 web_fetch reads pages directly, and opens them in a real browser (Google Chrome, or Playwright's Chromium) when
 a site blocks simple readers with a bot check or the page needs JavaScript.
 """
 
+import base64
 import contextlib
+import http.client
 import json
 import math
 import os
@@ -24,9 +27,9 @@ from documents import pdf_text
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from net import UA, ascii_url
 from pydantic import Field
 
-UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
 OLLAMA_API_KEY = os.environ.get("OLLAMA_API_KEY", "").strip()
 MAX_DOWNLOAD_BYTES = 30_000_000  # PDFs larger than this aren't fetched; HTML is cut here
 MAX_SNIPPET_CHARS = 500  # per search result; Ollama's results can carry long page extracts
@@ -68,19 +71,25 @@ def is_bot_check(html):
 
 def http_fetch(url, data=None, timeout=20):
     """(body bytes, content type, charset) of url; bodies over MAX_DOWNLOAD_BYTES are cut there."""
-    req = urllib.request.Request(url, data=data, headers={"User-Agent": UA})
     try:
+        req = urllib.request.Request(ascii_url(url), data=data, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(MAX_DOWNLOAD_BYTES + 1)
             return body, resp.headers.get_content_type(), resp.headers.get_content_charset() or "utf-8"
     except urllib.error.HTTPError as e:
         with e:
-            body = e.read(200_000).decode("utf-8", errors="replace")
+            try:
+                body = e.read(200_000).decode("utf-8", errors="replace")
+            except (OSError, http.client.HTTPException):
+                body = ""
         if e.code in (403, 429, 503) and is_bot_check(body):
             raise BotCheck(f"{url}: the site blocks simple readers with a bot check (HTTP {e.code})") from e
         raise ToolError(f"{url}: {e}") from e
-    except OSError as e:  # URLError, timeouts; ToolError passes the message to the model
-        raise ToolError(f"{url}: {e}") from e
+    # URLError, timeouts, an address it can't send (ValueError), a reply cut off (HTTPException). ToolError passes
+    # the message to the model; anything else reaches it only as "Error executing tool".
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise ToolError(f"{url}: {type(e).__name__}: {e}" if isinstance(e, http.client.HTTPException)
+                        else f"{url}: {e}") from e
 
 
 def decode(body, charset):
@@ -141,10 +150,80 @@ def duckduckgo_search(query, max_results):
     results = [r for r in parser.results if "duckduckgo.com/y.js" not in r["url"]][:max_results]  # skip ads
     if not results and "anomaly-modal" in page:
         # Bot check after too many searches; saying "No results." would mislead the model.
-        hint = "" if OLLAMA_API_KEY else (" (with a free ollama.com API key in OLLAMA_API_KEY, searches use "
-                                          "Ollama's web search instead)")
-        raise ToolError(f"DuckDuckGo is temporarily blocking automated searches (bot check); search is unavailable{hint}")
+        raise ToolError("DuckDuckGo is blocking automated searches for now (a bot check)")
     return results
+
+
+class _BingParser(HTMLParser):
+    """Results on Bing's page: in each <li class="b_algo">, the link in its first <h2>, and the first <p> after it."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.results, self._field, self._h2 = [], None, False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "li" and "b_algo" in (attrs.get("class") or "").split():
+            self.results.append({"title": "", "url": "", "snippet": ""})
+            self._h2 = False
+        elif not self.results:
+            return
+        elif tag == "h2":
+            self._h2 = True
+        elif tag == "a" and self._h2 and not self.results[-1]["url"]:
+            self.results[-1]["url"] = bing_target(attrs.get("href") or "")
+            self._field = "title"
+        elif tag == "p" and self.results[-1]["url"] and not self.results[-1]["snippet"]:
+            self._field = "snippet"
+
+    def handle_endtag(self, tag):
+        if (tag, self._field) in (("a", "title"), ("p", "snippet")):
+            self._field = None
+
+    def handle_data(self, data):
+        if self._field:
+            self.results[-1][self._field] += data
+
+
+def bing_target(href):
+    """Where a Bing result's link goes: Bing links to bing.com/ck/a?...&u=a1<the address, in base64>."""
+    u = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("u", [""])[0]
+    if u.startswith("a1"):
+        try:
+            return base64.urlsafe_b64decode(u[2:] + "=" * (-len(u[2:]) % 4)).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return href
+
+
+def bing_search(query, max_results):
+    parser = _BingParser()
+    parser.feed(http_get("https://www.bing.com/search?" + urllib.parse.urlencode({"q": query})))
+    found = [r for r in parser.results if r["url"].startswith(("http://", "https://")) and r["title"].strip()]
+    for r in found:
+        r["snippet"] = re.sub(r"\s*Read more$", "", r["snippet"].strip())  # the link at the end of a cut snippet
+    return found[:max_results]
+
+
+def free_search(query, max_results):
+    """DuckDuckGo's results, or Bing's when DuckDuckGo blocks the search (a bot check, seen often) or finds nothing."""
+    try:
+        results, blocked = duckduckgo_search(query, max_results), None
+    except ToolError as e:  # its bot check, or it can't be reached
+        results, blocked = [], e
+    if results:
+        return results
+    try:
+        results, problem = bing_search(query, max_results), "Bing found nothing"
+    except ToolError as e:
+        results, problem = [], f"Bing failed too ({e})"
+    if results or not blocked:
+        if results and blocked:
+            print(f"{blocked}; searched with Bing", file=sys.stderr)  # in ollama-web's logs/web.log
+        return results
+    hint = "" if OLLAMA_API_KEY else (" (with a free ollama.com API key in OLLAMA_API_KEY, searches use Ollama's "
+                                      "web search instead)")
+    raise ToolError(f"Search is unavailable for now: {blocked}, and {problem}{hint}")
 
 
 @mcp.tool(structured_output=False, annotations=READS)
@@ -158,7 +237,7 @@ def web_search(query: str, max_results: int = 5) -> str:
         except (OSError, ValueError, KeyError, TypeError) as e:  # bad key, outage, ...: fall back
             print(f"Ollama web search failed, using DuckDuckGo: {e}", file=sys.stderr)
     if results is None:
-        results = duckduckgo_search(query, max_results)
+        results = free_search(query, max_results)
     if not results:
         return "No results."
     return "\n\n".join(
@@ -356,12 +435,19 @@ def web_fetch(
     )
 
 
+_no_browser = ""  # why no browser could start, once that happened
+
+
 def browser_html(url):
     """The page's HTML after a real browser has run it, for pages that need JavaScript or block simple readers.
 
     Uses Google Chrome if it's installed, else Playwright's own Chromium (.venv/bin/playwright install chromium),
-    with a fresh profile each time: none of your logins or cookies.
+    with a fresh profile each time: none of your logins or cookies. If neither starts, later pages don't try again
+    (a try can take 30 s) until ollama-web starts again.
     """
+    global _no_browser
+    if _no_browser:
+        raise ToolError(_no_browser)
     try:
         from playwright.sync_api import Error as PlaywrightError, sync_playwright
     except ImportError as e:
@@ -379,8 +465,9 @@ def browser_html(url):
                 first = str(e).splitlines()[0].removeprefix("BrowserType.launch: ").rstrip(".")
                 problems.append(f"{name}: {'not installed' if 'xecutable doesn' in first else first}")
         if not browser:
-            raise ToolError(f"no browser could start ({'; '.join(problems)}). Install Google Chrome, or run "
-                            ".venv/bin/playwright install chromium")
+            _no_browser = (f"no browser could start ({'; '.join(problems)}). Install Google Chrome, or run "
+                           ".venv/bin/playwright install chromium, then start ollama-web again")
+            raise ToolError(_no_browser)
         try:
             # Headless Chrome names itself "HeadlessChrome", which bot checks refuse; say what it is instead.
             ua = UA.replace("Chrome/130", f"Chrome/{browser.version.split('.')[0]}")
