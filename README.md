@@ -1,0 +1,204 @@
+# ollama-web
+
+Chat with a local Ollama model that can use tools from MCP servers. Ships with:
+
+- `web` (`servers/web.py`): `web_search`, and `web_fetch` for pages and PDFs. Search uses DuckDuckGo, or
+  Ollama's web search API when `OLLAMA_API_KEY` is set (a free key from https://ollama.com/settings/keys;
+  searches then go to ollama.com, and DuckDuckGo is the fallback). Put `export OLLAMA_API_KEY=...` in
+  `~/.zshrc` to use it. When a site blocks simple readers with a bot check, or a page needs JavaScript,
+  `web_fetch` opens it in a real browser out of sight: Google Chrome if installed, else Playwright's
+  Chromium (`.venv/bin/playwright install chromium`, ~200 MB), with a fresh profile each time, so none
+  of your logins or cookies. Some bot checks still refuse it.
+- `github` (`servers/github.py`): read-only pull requests through the GitHub CLI and your own sign-in
+  (`gh auth login` once): list (in a repo, or yours anywhere with `@me`), view with reviews and comments,
+  diff, and CI checks. It can't change anything: it only runs `gh pr list/view/diff/checks` and
+  `gh search prs`.
+- `code` (`servers/code.py ROOT --read-only DIR... --images-only DIR... --undo-dir DIR --scratch DIR`): `list_dir`,
+  `find_files`, `grep`, `read_file` (text and PDF), `read_image` (also QEMU's `.ppm` screendumps; `region` shows
+  part of an image enlarged, e.g. a 1px text cursor), `git` (status, log, diff, show, blame; read-only, so it needs no
+  approval), `edit_file` / `write_file`, and `run_command` under ROOT (`~/code` in `mcp.json`). The file tools
+  can also read, never change, the read-only folders, and see only images and folders in the images-only
+  ones: `~/Desktop`, for screenshots ("look at my latest screenshot" works through `list_dir` with
+  `newest_first`), without its documents. They can't reach anything else (symlinks included), never write inside `.git`, and never show or write secret files (`.env`, `*.pem`, `.npmrc`, ...,
+  in any letter case). `run_command` runs a shell command in a folder under ROOT with your terminal's
+  environment (`"inheritEnv": true`) and a timeout (default 120s, max 600s); its output shows as it runs,
+  and Ctrl-C or quitting stops it. Every write shows you the diff, and every command its text, and asks
+  `Allow? [y/N]` (MCP elicitation). Each write first saves what it replaces in `~/.ollama_web/undo`, so
+  `/undo` can put it back. The model keeps its temporary files (test scripts, screenshots, logs) in `scratch/`
+  here instead of in your projects; files there older than 7 days are deleted when the server starts.
+
+`--yes` skips those questions (they're still printed), except for commands that look destructive or could
+send files out (`sudo`, `rm`, `git push`/`reset --hard`/`checkout .`, `curl ... | sh`, `curl -d @file`, `scp`,
+...), which always ask. Once web content is in the chat, `--yes` pauses and everything asks again until
+`/clear`, because a page could be steering the model. The checks are heuristics, not a sandbox: keep
+private documents out of the readable folders.
+
+`--dangerously-skip-permissions` never asks: every change and command runs as if you had typed it, including
+the destructive ones and after web content (only `/undo` still asks, since you started it). The changes and
+commands are still printed, and `/undo` can take back file changes, but not what a command did.
+
+Images and PDFs: mention a file's path in your message (or drag the file into the terminal) and it is
+attached, from anywhere on disk: images for the vision model (scaled to 1568 px with macOS `sips`;
+HEIC/WebP/etc. converted to JPEG), a PDF as its text (about the first 40,000 characters). A screenshot can
+also be named alone ("Screenshot 2026-11-19 at 3.58.37 PM", found in the screenshot folder). Names typed with
+a plain space where macOS puts a special one (before AM/PM), in another case, or (for the file tools) without
+the extension still match.
+
+```bash
+./ollama-web                   # interactive chat (/help lists commands)
+./ollama-web "question"        # one-shot
+./ollama-web --resume          # continue your most recent chat (also works with a one-shot question)
+./ollama-web --resume 3f2a1b9c # continue the chat with this ID (its first 8 characters are enough)
+cat error.log | ./ollama-web "why does this fail?"   # piped input is added to the question
+./ollama-web --model qwen2.5:7b --think on --verbose
+./ollama-web --private         # nothing saved: no chat file, no input history
+```
+
+The default model is `qwen3.8:27b-mlx`, the MLX build for Apple silicon; elsewhere use `--model qwen3.8:27b`.
+`/model` lists installed models and `/model NAME` switches the chat to one; what a model can't do (tools,
+thinking, images) is turned off for it. If Ollama isn't running, the Ollama app is opened; if the model
+isn't installed, startup says so and lists the installed ones.
+
+## In the chat
+
+- ↑/↓ recall earlier messages, also from past sessions. A paste stays one message however many lines it
+  has: paste, add your question, press Enter. Option+Enter (Esc, Enter; in Emacs vterm also Shift+Enter)
+  starts a new line. Ctrl-C clears the line; Ctrl-D or `/bye` exits. A dim line under each answer marks where
+  the next `>>>` prompt starts.
+- Answers are formatted as they stream (bold, `code`, headings, lists, tables), wrapped at words with
+  bullets lined up. Links show as their text and a number, with the addresses listed at the end; code
+  blocks get a thin frame and print as written so they copy cleanly, and `/copy code` copies the last one
+  (`/copy` the whole answer).
+  `--plain` (or `NO_COLOR`) prints answers as written. While the model reads, a dim `[reading... 5s]`
+  line shows it's working (`[reading the chat... 5s]` while a first prompt waits for the startup pre-read: model
+  load and, for `--resume`, the chat; minutes for a big one), and answers that take 45s or more end with a macOS notification
+  (`--notify-after`).
+- `/retry` answers your last message again; `/retry think` does it with thinking on. Thinking is `auto` by
+  default: the model thinks for the first step of a message that looks hard (errors, code, "why", math,
+  design), and in long tool chains only at the steps that decide most, not at every one (~2,500 tokens, a few
+  minutes in a long chat, each time). Before its first file change for a message it must say what is wrong,
+  with file:line, and every 25 tool calls what it now knows; it thinks for both. In a replay of a real
+  debugging chat, that is what turned a wrong fix into the right one. When it stops calling tools after
+  changing files, it is asked once for the check behind each change (a test or run that would have failed
+  without it), so it can't end "fixed" untested. `/think on|low|medium|xhigh` (or
+  `--think`) thinks at every step, `/think off` never (fastest).
+- If Ollama fails mid-answer (e.g. it restarted), the chat shows the error and goes on: ↑ brings the
+  message back to send again. If tools had already run, their results are kept, so say "continue".
+- `/undo` takes back the model's last file change, after showing the diff; the model is told.
+- `/claude TASK` hands TASK to Claude Code in `~/code`: through `ai-sandbox claude` on a Pinterest laptop,
+  else your own `claude`. It runs unattended like your usual Claude sessions
+  (`--dangerously-skip-permissions`), showing each step it takes. A long answer is rewritten by the local
+  model to what you need (results, paths, commands, warnings, questions), from Claude's text only (no
+  tools, no checking of its own); `/claude full` shows all of it.
+  Later `/claude` tasks continue the same Claude conversation, also after `--resume`; `/claude new TASK`
+  starts over. Every task uses Claude (and its cost); only you can start one, not the local model.
+- Every chat is saved after each answer, under an ID like Claude Code's session IDs (a UUID), shown when you
+  quit: `[resume this chat with: ollama-web --resume ID]`. `/resume` lists recent chats with their IDs,
+  `/resume WORD` searches them, and `/resume N` or `/resume ID` continues one; `/clear` starts a new chat and
+  keeps the old one. A compacted chat keeps its ID; the full chat before it gets a new one. A resumed chat is pre-read
+  while you type (one with images up to the message with the first image). `/export [FILE]` saves the chat as Markdown, and `/private`
+  stops saving it (what was saved is deleted).
+- Notes: `/remember TEXT` adds a line to `notes.md` in this folder, which every new chat reads, like Claude
+  Code's `~/.claude/CLAUDE.md` (who you are, how you like answers); `/notes` shows it, and you can edit the file.
+- Project instructions, like a project's CLAUDE.md: a folder's `OLLAMA.md`, else its `AGENTS.md`, else its
+  `CLAUDE.md`. New chats read the files of the folder you start in and of the folders above it, and the model
+  gets a folder's file with its first tool result there (once per chat; again after compaction). A line that is
+  only `@file.md` pulls in that file. Each file is cut at 12,000 characters (~3k tokens). An empty `OLLAMA.md`
+  keeps a folder's other file (e.g. one written for Claude) away from the model. Notes for a folder that you'd
+  rather keep out of its repo go in `instructions/` here, by the folder's path under your home folder:
+  `instructions/code/Mayax.md` is for `~/code/Mayax`, after the folder's own file. `/notes` lists the files in use.
+
+The context is 64k tokens (`--context` changes it; Ollama's own default here is 32k). qwen3.8 needs about
+64 KB of memory per token of context, so a full 64k chat adds ~4 GB; a longer chat also re-reads more
+slowly when it isn't cached (~140 tokens/s at the start, ~85 by 60k tokens: a 75k-token chat takes ~13 minutes
+before the answer starts; ollama-web waits up to an hour for Ollama's first reply). Ollama drops its copy of a chat when memory runs low;
+when a step then reads the chat again for a minute or more, a dim line says so. That's why a chat is kept under
+32k tokens whatever the context (`--compact-at TOKENS`; 0 = only near the context's end): reading it again then
+takes ~4 minutes, not ~10 at 64k or ~14 at 82k. Once a chat fills 70% of the context (or nears 32k), each answer
+ends with how full it is. At 85% (or past 32k) ollama-web first cuts the old tool results (long command output, file reads, images) down
+to a short start and end, leaving the questions, answers, decisions and findings word for word; if that
+doesn't free enough room it is compacted automatically, because past 100% Ollama silently drops the oldest
+messages. A long chain of tool calls stops before it would overflow (or once it passes 32k), keeping its results; the
+chat is shortened or compacted and the model goes on by itself (up to 6 times in a row; Ctrl-C stops it). The summary keeps the findings it gave you and marks each conclusion checked or unchecked.
+`/compact` summarizes the chat any time (it doesn't cut first), and the model continues from the summary
+(the full chat stays in `/resume`).
+
+Cutting old tool results re-reads the chat from the first cut result on, ~5 minutes for 40k tokens at
+~100-130 tokens/s; it runs only where compaction would have run, about once per long task.
+
+  For a task of 3 or more steps, the model keeps its plan in a built-in `update_plan` tool (`/tools` lists it):
+  it calls it at the start and again as a step starts or finishes, sending the whole list each time. The plan
+  shows as `✓`/`▶`/`·` lines, is saved with the chat, and—because ollama-web keeps it, not the model—comes back
+  after compaction, so a long task keeps its place even when the chat is summarized.
+
+  For a question that needs more than about 5 files read (survey a folder, find every place a value is set), the
+  model is told to hand it to a built-in `ask_helper` tool instead of reading them itself (`/tools` lists it). The helper runs a second model loop in its own fresh
+  context with the read-only tools that stay on this computer, and returns only its short answer (with file:line,
+  cut to 4,000 characters), so the main chat keeps the conclusion without the 20-60k tokens of files the helper
+  read. The helper's steps show dim and indented (`  helper › [read_file] ...`), and it makes at most 40 tool
+  calls; if its own context fills first, it answers from what it has read. It can't change files or run commands, and—being a separate loop—it can't start its own helper or touch
+  the plan. It can't see the main chat, so the task must carry everything the helper needs to know.
+
+  A cost to know (unverified; measure it): Ollama likely keeps one cached prompt per model slot, so the
+  helper's requests replace the main chat's cached prompt, and the main chat's next step re-reads its whole
+  chat once (~5-7 minutes at 40k tokens). Setting `OLLAMA_NUM_PARALLEL` to 2 or more may avoid that, at the
+  cost of more memory. The helper prints its token count when it finishes, so you can see the cost.
+
+Chats, undo copies and input history live in `~/.ollama_web/` (owner-only). Chats hold everything
+you and the tools saw, such as file contents and pasted logs; delete files in `~/.ollama_web/chats/` to
+forget a chat. The system prompt also carries working rules (read before editing, verify before claiming
+success, trace a bug to its file:line and check every condition on the way, re-read the code when checks fail,
+treat summaries and handoffs as leads, report errors, don't re-fetch what's already in the chat, answer only what
+was asked). Every 25 tool calls in one answer, the model is asked to tell you in a few lines what it now thinks
+and on what evidence, so a long run can't follow a wrong idea unnoticed.
+
+## Setup, Emacs, tests
+
+- `./install.sh` sets up a new Mac: the Ollama app, Python 3.10+, the model, a browser for web pages
+  (Chrome, or Playwright's Chromium), the GitHub CLI and the `ollama-web` alias
+  (`./install.sh --dry-run` shows what it would do; `./install.sh qwen3.5:9b` for a 16 GB laptop). The
+  first run of `ollama-web` creates `.venv` and installs `requirements.txt`, and later runs install it again
+  when it changes.
+- Emacs (`emacs/ollama-web.el`, autoloaded from `~/.emacs.d/init.el`): `M-x ollama-web` opens the chat in a
+  vterm buffer (`C-u` resumes the last chat), `M-x ollama-web-send-region` pastes the region (or the buffer)
+  into it as one message labeled with its file and lines, and `M-x ollama-web-send-file` puts the file's path
+  in for the model to read.
+- `.venv/bin/python tests/run.py` runs the tests (about a minute): unit checks and chats against a fake
+  Ollama (`tests/fake_ollama.py`). They don't use the model or the network, and keep all their files in a
+  temporary folder.
+  - Replays: `.venv/bin/python tests/replay.py NAME [--think on|off] [--host URL] [--chats DIR]` asks a saved
+    chat a question at a chosen point, with today's rules and settings, and checks the answer against
+    `expect`/`reject` regexes, so a change to the rules or to ollama-web can be tried on a real failure
+    instead of guessed. A case is `tests/replays/NAME.json` (see `mayax-caret.json`): the chat and the point
+    in it (`upto`, the messages kept), the `context` that holds them (default 64k; a chat that doesn't fit isn't
+    replayed, since Ollama would drop its start), the question, and the patterns a right answer must say (and must not).
+    The chat is cut at that point, the system prompt and tools are built as a new chat's would, and the
+    question is asked with the tools off (it's about what the chat already holds). Each run prints pass or
+    fail per pattern, the seconds and the prompt/answer tokens, and writes the answer to
+    `scratch/replays/NAME-TIME.md`; it exits non-zero if any check fails. `--think on|off` overrides the
+    case's thinking. This uses the real model and takes minutes per run: the 93k-token mayax-caret replay took
+    21 minutes with thinking, so it isn't part of `tests/run.py`. Run `.venv/bin/python tests/replay.py
+    mayax-caret` when the model is free.
+
+## Adding an MCP server
+
+Add an entry to `mcp.json`. It uses the same `mcpServers` format as Claude Code / Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "web": { "command": ".venv/bin/python", "args": ["servers/web.py"] },
+    "files": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "~/Desktop"] },
+    "remote": { "type": "http", "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer ${TOKEN}" } },
+    "old": { "command": "npx", "args": ["-y", "some-mcp-server"], "disabled": true }
+  }
+}
+```
+
+- Stdio servers start in this directory; relative paths resolve against it. `${VAR}` expands.
+- Remote servers: `"type": "http"` (streamable HTTP) or `"sse"`.
+- Server stderr goes to `logs/<name>.log`.
+- If two servers expose the same tool name, the later one is renamed `<server>__<tool>`.
+- Every enabled tool is described to the model on each turn; keep the set small for local models.
+- A server's read-only tools that reach the outside world (MCP `readOnlyHint` and `openWorldHint`) pause
+  `--yes` once they've been used in a chat.

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Runs ollama_web.py with this project's virtualenv, creating it on first use and
+# installing requirements.txt again whenever it changes.
+dir=$(dirname "$(realpath "$0")")
+if [ ! -x "$dir/.venv/bin/python" ]; then
+  # The packages need Python 3.10+, and macOS's own python3 is 3.9: take the newest one found.
+  python=""
+  for candidate in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
+    if command -v "$candidate" >/dev/null 2>&1 &&
+       "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+      python=$candidate
+      break
+    fi
+  done
+  if [ -z "$python" ]; then
+    echo "ollama-web needs Python 3.10 or newer (macOS's own python3 is 3.9): brew install python" >&2
+    exit 1
+  fi
+  "$python" -m venv "$dir/.venv" || exit 1
+fi
+stamp="$dir/.venv/.requirements-installed"
+if [ ! -f "$stamp" ] || [ "$dir/requirements.txt" -nt "$stamp" ]; then
+  "$dir/.venv/bin/pip" install -q --disable-pip-version-check -r "$dir/requirements.txt" && touch "$stamp" || exit 1
+fi
+exec "$dir/.venv/bin/python" "$dir/ollama_web.py" "$@"

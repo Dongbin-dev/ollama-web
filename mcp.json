@@ -1,0 +1,30 @@
+{
+  "mcpServers": {
+    "web": {
+      "command": ".venv/bin/python",
+      "args": [
+        "servers/web.py"
+      ]
+    },
+    "code": {
+      "command": ".venv/bin/python",
+      "args": [
+        "servers/code.py",
+        "~/code",
+        "--images-only",
+        "~/Desktop",
+        "--undo-dir",
+        "~/.ollama_web/undo",
+        "--scratch",
+        "~/code/ollama-web/scratch"
+      ],
+      "inheritEnv": true
+    },
+    "github": {
+      "command": ".venv/bin/python",
+      "args": [
+        "servers/github.py"
+      ]
+    }
+  }
+}
