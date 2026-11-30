@@ -13,6 +13,7 @@
         "~/code",
         "--images-only",
         "~/Desktop",
+        "~/.ollama_web/pictures",
         "--undo-dir",
         "~/.ollama_web/undo",
         "--scratch",

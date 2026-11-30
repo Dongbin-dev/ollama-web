@@ -8,6 +8,10 @@
 ;;   M-x ollama-web-send-file    put this buffer's file path into the chat: the model reads code files
 ;;                               with its tools, and images and PDFs are attached
 ;;
+;; Pictures the model shows (a diagram it draws, a picture from the web) open in a window beside the
+;; chat, or in Preview when Emacs runs in a terminal: the chat asks vterm for `ollama-web-show-picture'
+;; with an escape sequence (`vterm-eval-cmds').
+;;
 ;; Text is sent as a bracketed paste, so it stays one message however many lines it has.  It waits
 ;; for the chat's ">>> " prompt first: a paste sent while the model is answering would arrive as
 ;; separate lines.
@@ -23,6 +27,14 @@
 
 (defcustom ollama-web-command (expand-file-name "~/code/ollama-web/ollama-web")
   "Command line that starts the chat."
+  :type 'string)
+
+(defcustom ollama-web-pictures-directory (expand-file-name "~/.ollama_web/pictures/")
+  "Folder the chat saves its pictures in.  Only pictures in it are shown."
+  :type 'directory)
+
+(defcustom ollama-web-picture-viewer "open"
+  "Program that shows a picture when Emacs can't, e.g. in a terminal."
   :type 'string)
 
 (defconst ollama-web-buffer-name "*ollama-web*")
@@ -101,6 +113,32 @@ Code files are read with the model's tools; images and PDFs are attached."
   (unless buffer-file-name
     (user-error "This buffer isn't visiting a file"))
   (ollama-web--send (concat (abbreviate-file-name buffer-file-name) " ")))
+
+;;;###autoload
+(defun ollama-web-show-picture (file)
+  "Show FILE, a picture from the chat, in a window beside it; the chat keeps the cursor.
+Where Emacs can't show images (in a terminal), `ollama-web-picture-viewer'
+shows it.  The chat asks for this through vterm.  Any program in a vterm
+can, so only image files in `ollama-web-pictures-directory' are shown."
+  (let ((file (expand-file-name file)))
+    (cond
+     ((not (and (file-regular-p file)
+                (file-in-directory-p file ollama-web-pictures-directory)
+                (string-match-p (image-file-name-regexp) file)))
+      (message "ollama-web: not showing %s: it isn't one of the chat's pictures" file))
+     ((not (display-images-p))
+      (call-process ollama-web-picture-viewer nil 0 nil file))  ; 0: don't wait for it
+     (t
+      (let ((buf (find-file-noselect file)))
+        (with-current-buffer buf
+          (unless (derived-mode-p 'image-mode)
+            (image-mode)))  ; an SVG can open as XML text
+        ;; In the window of the last picture if one shows, else in a new one; never the chat's.
+        (display-buffer buf '((display-buffer-reuse-mode-window display-buffer-pop-up-window)
+                              (mode . image-mode)
+                              (inhibit-same-window . t))))))))
+
+(add-to-list 'vterm-eval-cmds '("ollama-web-show-picture" ollama-web-show-picture))
 
 (provide 'ollama-web)
 ;;; ollama-web.el ends here

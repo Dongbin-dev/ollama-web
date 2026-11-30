@@ -1,5 +1,5 @@
-"""Load an image file for a vision model: scaled down and converted to PNG/JPEG with macOS `sips`. Also finds
-files named loosely, e.g. a macOS screenshot typed without its special space."""
+"""Load an image file for a vision model: scaled down and converted to PNG/JPEG with macOS `sips`, which also
+draws SVG. Also finds files named loosely, e.g. a macOS screenshot typed without its special space."""
 
 import shutil
 import struct
@@ -15,6 +15,7 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", 
 # Longest side sent to the model. Each ~28px square is one token for Qwen-style vision models, so a
 # full Retina screenshot (3000+ px) would cost several thousand tokens; 1568 px keeps text legible.
 MAX_SIDE = 1568
+SVG_SIDE = 1024  # an SVG is drawn this long on its longest side: ~1,000 image tokens at 4:3, sharp text
 MAX_FILE_BYTES = 50_000_000
 ZOOM_SIDE = 800  # a region is enlarged to about this long a side (at most MAX_ZOOM times), so 1px details show
 MAX_ZOOM = 8
@@ -22,6 +23,11 @@ MAX_ZOOM = 8
 
 def is_image(path):
     return Path(path).suffix.lower() in IMAGE_EXTENSIONS
+
+
+def is_picture(path):
+    """An image, or an SVG drawing: load_image draws one, and as text a program reads it too (read_file)."""
+    return is_image(path) or Path(path).suffix.lower() == ".svg"
 
 
 def _loose(name):
@@ -42,8 +48,9 @@ def find_file(path):
         return None
     want = _loose(path.name)
     matches = [p for p in entries if _loose(p.name) == want]
-    if not matches and path.suffix.lower() not in IMAGE_EXTENSIONS | {".pdf"}:  # "...3.58.37 PM" has suffix ".37 PM"
-        matches = [p for p in entries if _loose(p.stem) == want and p.suffix.lower() in IMAGE_EXTENSIONS | {".pdf"}]
+    named = IMAGE_EXTENSIONS | {".svg", ".pdf"}
+    if not matches and path.suffix.lower() not in named:  # "...3.58.37 PM" has suffix ".37 PM"
+        matches = [p for p in entries if _loose(p.stem) == want and p.suffix.lower() in named]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -115,12 +122,15 @@ def load_image(path, region=None):
     """Return (bytes, format, note) ready to send; raises ValueError if it can't be used.
 
     region (left, top, right, bottom, in the image's pixels, right and bottom excluded) sends only that part,
-    enlarged so that small details such as a 1px text cursor show."""
+    enlarged so that small details such as a 1px text cursor show. An SVG is drawn first (SVG_SIDE on its
+    longest side), and a region is in the drawing's pixels."""
     path = Path(path)
-    if not is_image(path):
-        raise ValueError(f"{path.name}: not an image file ({', '.join(sorted(IMAGE_EXTENSIONS))})")
+    if not is_picture(path):
+        raise ValueError(f"{path.name}: not an image file ({', '.join(sorted(IMAGE_EXTENSIONS | {'.svg'}))})")
     if path.stat().st_size > MAX_FILE_BYTES:
         raise ValueError(f"{path.name}: {path.stat().st_size / 1e6:.0f} MB is too large")
+    if path.suffix.lower() == ".svg":
+        return _svg(path, region)
     kind = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg"}.get(path.suffix.lower())
     original = path.read_bytes() if kind else b""
     problem = kind and image_problem(original)
@@ -147,6 +157,27 @@ def load_image(path, region=None):
         subprocess.run([*cmd, str(path), "--out", str(out)], capture_output=True, timeout=60, check=True)
         new_w, new_h = _size(sips, out)
         return out.read_bytes(), "jpeg", f"{width}x{height} -> {new_w}x{new_h} JPEG"
+
+
+def _svg(path, region):
+    """An SVG drawn as PNG, whole or a region of it. macOS's sips draws it (with CoreSVG), but not <marker>s,
+    e.g. arrowheads; the note says so when the file has some."""
+    sips = shutil.which("sips")
+    if not sips:
+        raise ValueError(f"{path.name}: drawing an SVG needs macOS sips")
+    unshown = "; its <marker>s (e.g. arrowheads) aren't drawn here" if b"<marker" in path.read_bytes() else ""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "drawn.png"
+        res = subprocess.run([sips, "-s", "format", "png", "-Z", str(SVG_SIDE), str(path), "--out", str(out)],
+                             capture_output=True, text=True, timeout=60)
+        if res.returncode or not out.exists():
+            first = next((l for l in (res.stderr + res.stdout).splitlines() if "rror" in l), "no picture came out")
+            raise ValueError(f"{path.name}: macOS couldn't draw the SVG ({first.strip()})")
+        if region:
+            data, kind, note = _region(sips, out, region)
+            return data, kind, f"drawn at {note}{unshown}"
+        width, height = _size(sips, out)
+        return out.read_bytes(), "png", f"drawn at {width}x{height}{unshown}"
 
 
 def _region(sips, path, region):

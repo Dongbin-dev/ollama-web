@@ -37,7 +37,7 @@ from typing import Annotated, Literal
 
 from documents import is_pdf, pdf_text
 import instructions
-from images import find_file, is_image, load_image, parse_region
+from images import find_file, is_image, is_picture, load_image, parse_region
 from mcp.server.mcpserver import Context, Elicit, ElicitationResult, Image, MCPServer, Resolve
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -192,8 +192,9 @@ def _images_only(p):
 
 
 def _visible(p):
-    """Whether the file tools may show or open p: in an images-only folder, only folders and images."""
-    return not _images_only(p) or p.is_dir() or is_image(p)
+    """Whether the file tools may show or open p: in an images-only folder, only folders and pictures (images
+    and SVG drawings)."""
+    return not _images_only(p) or p.is_dir() or is_picture(p)
 
 
 def _rel(p):
@@ -532,8 +533,8 @@ def read_image(
     region: Annotated[str, Field(description="Only this part, enlarged to see small details: 'left,top,right,bottom' "
                                              "in the image's pixels, e.g. '40,640,240,690'")] = "",
 ) -> list:
-    """Look at an image file (PNG, JPEG, GIF, WebP, HEIC, PPM, ...) and get its size. Large images are scaled down
-    first; pass region to see part of one up close."""
+    """Look at an image file (PNG, JPEG, GIF, WebP, HEIC, PPM, ...) or an SVG drawing, and get its size. Large
+    images are scaled down first, and an SVG is drawn 1024 px long; pass region to see part of one up close."""
     p = _resolve(path)
     if p.is_dir():
         raise ToolError(f"{_rel(p)} is a folder; use list_dir")

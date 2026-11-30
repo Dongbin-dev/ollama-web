@@ -68,6 +68,10 @@ run "$dir/ollama-web" --help >/dev/null
 if [ -d "/Applications/Google Chrome.app" ]; then echo "Browser for web pages: Google Chrome"
 else run "$dir/.venv/bin/playwright" install chromium; fi
 
+# The model's diagrams of boxes and arrows are laid out by Graphviz (without it, it draws them as SVG).
+if command -v dot >/dev/null; then echo "Graphviz: already installed"
+else run brew install graphviz; fi
+
 # Reading GitHub pull requests uses the GitHub CLI with your own sign-in.
 if command -v gh >/dev/null; then echo "GitHub CLI: already installed"
 else run brew install gh; fi

@@ -14,12 +14,13 @@ Chat with a local Ollama model that can use tools from MCP servers. Ships with:
   diff, and CI checks. It can't change anything: it only runs `gh pr list/view/diff/checks` and
   `gh search prs`.
 - `code` (`servers/code.py ROOT --read-only DIR... --images-only DIR... --undo-dir DIR --scratch DIR`): `list_dir`,
-  `find_files`, `grep`, `read_file` (text and PDF), `read_image` (also QEMU's `.ppm` screendumps; `region` shows
-  part of an image enlarged, e.g. a 1px text cursor), `git` (status, log, diff, show, blame; read-only, so it needs no
+  `find_files`, `grep`, `read_file` (text and PDF), `read_image` (also QEMU's `.ppm` screendumps, and SVG drawn
+  1024 px long; `region` shows part of an image enlarged, e.g. a 1px text cursor), `git` (status, log, diff, show, blame; read-only, so it needs no
   approval), `edit_file` / `write_file`, and `run_command` under ROOT (`~/code` in `mcp.json`). The file tools
   can also read, never change, the read-only folders, and see only images and folders in the images-only
   ones: `~/Desktop`, for screenshots ("look at my latest screenshot" works through `list_dir` with
-  `newest_first`), without its documents. They can't reach anything else (symlinks included), never write inside `.git`, and never show or write secret files (`.env`, `*.pem`, `.npmrc`, ...,
+  `newest_first`), without its documents, and `~/.ollama_web/pictures`, so the model can look at its own
+  pictures again. An SVG counts as a picture there; `read_file` still reads an SVG's text. They can't reach anything else (symlinks included), never write inside `.git`, and never show or write secret files (`.env`, `*.pem`, `.npmrc`, ...,
   in any letter case). `run_command` runs a shell command in a folder under ROOT with your terminal's
   environment (`"inheritEnv": true`) and a timeout (default 120s, max 600s); its output shows as it runs,
   and Ctrl-C or quitting stops it. Every write shows you the diff, and every command its text, and asks
@@ -39,7 +40,7 @@ commands are still printed, and `/undo` can take back file changes, but not what
 
 Images and PDFs: mention a file's path in your message (or drag the file into the terminal) and it is
 attached, from anywhere on disk: images for the vision model (scaled to 1568 px with macOS `sips`;
-HEIC/WebP/etc. converted to JPEG), a PDF as its text (about the first 40,000 characters). A screenshot can
+HEIC/WebP/etc. converted to JPEG, SVG drawn as PNG), a PDF as its text (about the first 40,000 characters). A screenshot can
 also be named alone ("Screenshot 2026-11-19 at 3.58.37 PM", found in the screenshot folder). Names typed with
 a plain space where macOS puts a special one (before AM/PM), in another case, or (for the file tools) without
 the extension still match.
@@ -139,12 +140,23 @@ Cutting old tool results re-reads the chat from the first cut result on, ~5 minu
   calls; if its own context fills first, it answers from what it has read. It can't change files or run commands, and—being a separate loop—it can't start its own helper or touch
   the plan. It can't see the main chat, so the task must carry everything the helper needs to know.
 
+  Pictures: when you ask for one, or when how things connect is hard to follow in words, the model can draw a
+  diagram with the built-in `draw_diagram` tool, as SVG it writes or, with Graphviz installed (`brew install
+  graphviz`), as a graph Graphviz lays out. With a web server in `mcp.json`, `show_web_picture` shows a picture
+  from the web (for a page's address, the model gets the page's pictures to pick from). Each picture is saved in
+  `~/.ollama_web/pictures/`, its path is printed (`[picture: ...]`), and in Emacs's vterm it opens in a window
+  beside the chat (in Preview when Emacs runs in a terminal). The model gets it back as an image (macOS `sips`
+  draws SVG at 1024 px, ~1,000 tokens), so it sees what you see and can redraw a messy one; it's told the
+  picture's path, and can look at it again with `read_image`. A web picture counts
+  as web content: `--yes` pauses after it. A chat that isn't saved (`/private`) keeps its pictures only until
+  ollama-web ends.
+
   A cost to know (unverified; measure it): Ollama likely keeps one cached prompt per model slot, so the
   helper's requests replace the main chat's cached prompt, and the main chat's next step re-reads its whole
   chat once (~5-7 minutes at 40k tokens). Setting `OLLAMA_NUM_PARALLEL` to 2 or more may avoid that, at the
   cost of more memory. The helper prints its token count when it finishes, so you can see the cost.
 
-Chats, undo copies and input history live in `~/.ollama_web/` (owner-only). Chats hold everything
+Chats, undo copies, pictures and input history live in `~/.ollama_web/` (owner-only). Chats hold everything
 you and the tools saw, such as file contents and pasted logs; delete files in `~/.ollama_web/chats/` to
 forget a chat. The system prompt also carries working rules (read before editing, verify before claiming
 success, trace a bug to its file:line and check every condition on the way, re-read the code when checks fail,
@@ -155,15 +167,17 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
 ## Setup, Emacs, tests
 
 - `./install.sh` sets up a new Mac: the Ollama app, Python 3.10+, the model, a browser for web pages
-  (Chrome, or Playwright's Chromium), the GitHub CLI and the `ollama-web` alias
+  (Chrome, or Playwright's Chromium), the GitHub CLI, Graphviz for diagrams and the `ollama-web` alias
   (`./install.sh --dry-run` shows what it would do; `./install.sh qwen3.5:9b` for a 16 GB laptop). The
   first run of `ollama-web` creates `.venv` and installs `requirements.txt`, and later runs install it again
   when it changes.
 - Emacs (`emacs/ollama-web.el`, autoloaded from `~/.emacs.d/init.el`): `M-x ollama-web` opens the chat in a
   vterm buffer (`C-u` resumes the last chat), `M-x ollama-web-send-region` pastes the region (or the buffer)
   into it as one message labeled with its file and lines, and `M-x ollama-web-send-file` puts the file's path
-  in for the model to read.
-- `.venv/bin/python tests/run.py` runs the tests (about a minute): unit checks and chats against a fake
+  in for the model to read. The chat's pictures open beside it through vterm (`vterm-eval-cmds`); `init.el`
+  registers that, so it also works when `ollama-web` was started from a shell in vterm. Only image files in
+  `~/.ollama_web/pictures/` are shown, since any program in a vterm can ask.
+- `.venv/bin/python tests/run.py` runs the tests (about 6 minutes): unit checks and chats against a fake
   Ollama (`tests/fake_ollama.py`). They don't use the model or the network, and keep all their files in a
   temporary folder.
   - Replays: `.venv/bin/python tests/replay.py NAME [--think on|off] [--host URL] [--chats DIR]` asks a saved

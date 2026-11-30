@@ -13,6 +13,8 @@ Replies depend on the last user message:
   helpme             asks ask_helper (task "COUNT FILES"); the helper's chat ("COUNT FILES") lists the dir, then
                      "HELPER FOUND ...", and the main model answers "MAIN GOT " + the helper's tool result
   replay:PATH        streams the text of the file PATH
+  drawme, drawbad    draw_diagram with an SVG (drawbad: broken XML)    drawdot   draw_diagram with a Graphviz graph
+  webpic URL         show_web_picture URL                 readback   read_image of the last picture shown
   (warm-up)          pre-reading a chat with a message containing "slow-warm-up" takes 5 s
   (compact)          summarizing a chat with a message "slow-compact" takes 4 s first
   anything else      "ECHO lines=N chars=M"
@@ -170,6 +172,22 @@ class H(BaseHTTPRequestHandler):
         if last == "badplan":
             call = {"function": {"name": "update_plan", "arguments": {"steps": [
                 {"step": "x", "status": "maybe"}]}}}
+            line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
+        if last in ("drawme", "drawbad", "drawdot"):
+            svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"><rect width="400" height="200" '
+                   'fill="white"/><rect x="20" y="70" width="120" height="60" fill="#cde"/><text x="80" y="105">Router'
+                   '</text></svg>')
+            args = {"drawme": {"title": "Home network!", "svg": svg}, "drawbad": {"title": "bad", "svg": "<svg><rect></svg>"},
+                    "drawdot": {"title": "graph", "dot": "digraph { router -> laptop }"}}[last]
+            call = {"function": {"name": "draw_diagram", "arguments": args}}
+            line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
+        if last == "readback":  # look again at the picture the last tool result says was shown
+            shown = [m for m in msgs if m["role"] == "tool" and "Shown to the user as " in m["content"]]
+            path = re.search(r"Shown to the user as (\S+?)[ .]", shown[-1]["content"])[1]
+            call = {"function": {"name": "read_image", "arguments": {"path": path}}}
+            line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
+        if last.startswith("webpic "):
+            call = {"function": {"name": "show_web_picture", "arguments": {"url": last.split()[1]}}}
             line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
         if last == "helpme":  # the main model hands the question to a helper
             call = {"function": {"name": "ask_helper", "arguments": {"task": "COUNT FILES"}}}

@@ -37,12 +37,14 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from contextlib import AsyncExitStack
 from pathlib import Path
 
 import claude_code
+import pictures
 from servers.documents import is_pdf, pdf_text
 from servers import instructions as instruction_files
 from servers.images import find_file, image_problem, load_image
@@ -961,6 +963,121 @@ UPDATE_PLAN_TOOL = {
 }
 
 
+# draw_diagram and show_web_picture are local tools too: the picture is saved in DATA_DIR/pictures, opened in
+# Emacs beside the chat (pictures.py), and given back to the model, so it sees what the user sees.
+def draw_tool(dot):
+    """draw_diagram's definition; with Graphviz installed (dot, its path), it also takes a graph to lay out."""
+    properties = {
+        "title": {"type": "string", "description": "a short name, e.g. 'home network'"},
+        "svg": {"type": "string", "description": ("a whole SVG document with width and height (about 800x600) and a "
+                                                  "white background. Draw arrowheads as <polygon>s: <marker>s "
+                                                  "don't show in the copy you get back")}}
+    how = "Pass svg"
+    if dot:
+        properties["dot"] = {"type": "string", "description": "a Graphviz graph, e.g. digraph { rankdir=LR; router -> laptop }"}
+        how = "Pass dot for boxes and arrows (Graphviz places them), or svg for anything else"
+    return {
+        "type": "function",
+        "function": {
+            "name": "draw_diagram",
+            "description": ("Show the user a diagram when they ask for a picture, or when how things connect (parts, "
+                            f"a flow, a network) is hard to follow in words. {how}. It opens beside the chat, and "
+                            "you get it back to check."),
+            "parameters": {"type": "object", "properties": properties, "required": ["title"]},
+        },
+    }
+
+
+WEB_PICTURE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "show_web_picture",
+        "description": ("Show the user a picture from the web (a photo, a chart, a diagram) when they ask for one or "
+                        "it helps them understand. Give the picture's address, or a page's: for a page you get its "
+                        "pictures to pick from. It opens beside the chat, and you see it too."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "the picture's (or a page's) web address"},
+                "title": {"type": "string", "description": "a short name, e.g. 'golden gate bridge'"}},
+            "required": ["url"]},
+    },
+}
+
+
+def show_picture(path, vision, drawn=False):
+    """Show the picture saved at path (in Emacs, or by its path) and return draw_diagram's or show_web_picture's
+    result: (text, [the picture as base64]) for a model that can see images, else text."""
+    shown = pictures.showable(path)
+    print(f"{pictures.emacs_request(shown)}{DIM}[picture: {tilde(shown)}]{RESET}")
+    where = f"Shown to the user as {tilde(path)}"  # read_image can look at it again later (mcp.json)
+    if not vision:
+        return f"{where}."
+    try:
+        data, _, note = load_image(path)
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        return f"{where}, but you can't see it: {e}" + (". Check the SVG." if drawn else ".")
+    check = " If a label overlaps or is cut off, draw it again with a fix." if drawn else ""
+    return f"{where} ({note}); this is what they see.{check}", [base64.b64encode(data).decode()]
+
+
+def save_picture(private, title, ext, content):
+    """A new file in DATA_DIR/pictures with content (text or bytes), or for a chat that isn't saved, in a folder
+    there that is deleted when ollama-web ends. Raises OSError."""
+    folder = DATA_DIR / "pictures"
+    private_dir(folder)
+    if private:
+        folder = pictures.private_folder(folder)
+        folder.mkdir(mode=0o700, exist_ok=True)
+    path = pictures.new_path(folder, title, ext)
+    (path.write_bytes if isinstance(content, bytes) else path.write_text)(content)
+    return path
+
+
+def run_draw_diagram(args, vision, dot, private=False):
+    """draw_diagram(args): draw the model's SVG, or with Graphviz (dot) its graph, and show it. private: the chat
+    isn't saved, so neither is the picture, past the end of ollama-web."""
+    svg, graph = args.get("svg") or "", args.get("dot") or ""
+    if not isinstance(svg, str) or not isinstance(graph, str) or bool(svg) == bool(graph):
+        return f"Error: pass {'svg or dot (not both)' if dot else 'svg'} as text."
+    if graph and not dot:
+        return "Error: Graphviz isn't installed here; draw it as svg."
+    try:
+        if graph:
+            svg = pictures.dot_to_svg(dot, graph)
+        elif problem := pictures.svg_problem(svg):
+            raise ValueError(problem)
+        path = save_picture(private, str(args.get("title") or "diagram"), ".svg", svg)
+    except ValueError as e:
+        return f"Error: {e}."
+    except OSError as e:
+        return f"Error: the picture couldn't be saved: {describe(e)}"
+    return show_picture(path, vision, drawn=True)
+
+
+def run_show_web_picture(args, vision, private=False):
+    """show_web_picture(args): download the picture at args["url"] and show it; for a web page, list its pictures.
+    private: as for run_draw_diagram."""
+    url = args.get("url")
+    if not isinstance(url, str) or not url.strip():
+        return "Error: give the picture's web address as url."
+    try:
+        body, ext, found = pictures.download(url.strip())
+    except ValueError as e:
+        return f"Error: {e}."
+    if body is None:
+        if not found:
+            return "Error: that's a web page with no pictures on it. Find a picture's own address and try again."
+        return ("That's a web page, not a picture. Its pictures (call show_web_picture again with one):\n"
+                + "\n".join(f"- {what}: {address}" for what, address in found))
+    title = args.get("title") if isinstance(args.get("title"), str) else ""
+    try:
+        path = save_picture(private, title or Path(urllib.parse.urlparse(url).path).stem, ext, body)
+    except OSError as e:
+        return f"Error: the picture couldn't be saved: {describe(e)}"
+    return show_picture(path, vision)
+
+
 def run_update_plan(chat, args):
     """update_plan(args): replace the chat's plan with the whole list and show it. Returns a short note.
 
@@ -986,7 +1103,8 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
            think_at_checks=False, local_tools=None, prefix="", max_tools=None, stop_at=None):
     """Run model turns until it stops calling tools; prints output as it streams.
 
-    local_tools: ollama-web's own tools (name -> function(args) -> text), run instead of the MCP hub.
+    local_tools: ollama-web's own tools (name -> function(args) -> text, or (text, base64 images)), run instead
+    of the MCP hub.
     tools_off: a tool call gets "tools are off" back instead of running (e.g. rewriting Claude's answer, where
     the model should only use the text it has); after two tries the answer ends.
     prefix: printed before every tool-call line (e.g. the helper's steps, dim and indented).
@@ -1109,7 +1227,8 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             # Local tools (ollama-web's own, e.g. update_plan) run here, before the MCP hub runs the rest.
             for i in pending:
                 if calls[i][0] in local_tools:
-                    results[i] = (local_tools[calls[i][0]](calls[i][1]), [])
+                    result = local_tools[calls[i][0]](calls[i][1])
+                    results[i] = result if isinstance(result, tuple) else (result, [])
             pending = [i for i in pending if i not in results]
         for i, result in zip(pending, hub.call_tools([calls[i] for i in pending])):
             results[i] = result
@@ -1180,7 +1299,7 @@ def drop_unreadable_images(messages, turn_start):
     return 0
 
 
-ATTACHABLE_END = re.compile(r"\.(?:png|jpe?g|gif|webp|heic|heif|tiff?|bmp|pdf)(?=$|[\s'\").,;:!?])", re.IGNORECASE)
+ATTACHABLE_END = re.compile(r"\.(?:png|jpe?g|gif|webp|heic|heif|tiff?|bmp|svg|pdf)(?=$|[\s'\").,;:!?])", re.IGNORECASE)
 # A macOS screenshot's name, e.g. "Screenshot 2026-11-19 at 3.58.37 PM" (older: "Screen Shot"; 24-hour clocks have
 # no AM/PM; "(2)" for a second one in the same second), with or without its extension.
 SCREENSHOT_NAME = re.compile(r"\bScreen ?shot \d{4}-\d\d-\d\d at \d{1,2}\.\d\d\.\d\d(?:\s?[AP]M)?(?: \(\d+\))?"
@@ -1519,13 +1638,20 @@ class Chat:
         # the model can use tools. They're never file changes, so they don't trigger BEFORE_CHANGE/DONE_CHECK.
         can_tools = self._can("tools")
         # ask_helper is a local tool that runs a second model loop; it has no local tools itself (a helper can't
-        # start a helper or change the plan), so it isn't given one of them either.
-        self.local_tools = ({"update_plan": lambda a: run_update_plan(self, a),
-                             "ask_helper": lambda a: self.ask_helper(a.get("task", ""))} if can_tools else {})
-        tools = list(self.hub.tools) if can_tools else []
-        if tools or can_tools:
-            tools.append(UPDATE_PLAN_TOOL)
-            tools.append(HELPER_TOOL)
+        # start a helper or change the plan), so it isn't given one of them either. show_web_picture reads the
+        # web, so it's there only when an MCP server does too (the user may run without web access).
+        dot = pictures.graphviz()
+        self.local_tools, local = {}, []
+        if can_tools:
+            self.local_tools = {"update_plan": lambda a: run_update_plan(self, a),
+                                "ask_helper": lambda a: self.ask_helper(a.get("task", "")),
+                                "draw_diagram": lambda a: run_draw_diagram(a, self.cfg.vision, dot, self.unsaved)}
+            local = [UPDATE_PLAN_TOOL, HELPER_TOOL, draw_tool(dot)]
+            if any(name in self.hub.outside_reads for name in self.hub.routes):
+                self.local_tools["show_web_picture"] = lambda a: run_show_web_picture(a, self.cfg.vision, self.unsaved)
+                local.append(WEB_PICTURE_TOOL)
+                self.hub.outside_reads.add("show_web_picture")  # --yes pauses once a picture is in the chat
+        tools = (list(self.hub.tools) + local) if can_tools else []
         if self.hub.tools and not tools:
             print(f"{DIM}[{name} can't use tools; chatting without them]{RESET}")
         self.auto_think = think == "auto"
@@ -2023,9 +2149,8 @@ class Chat:
         elif cmd == "/tools":
             for name, (server, _) in self.hub.routes.items():
                 print(f"  {name}  ({server})")
-            if self.local_tools:
-                print("  update_plan  (built-in)")
-                print("  ask_helper  (built-in)")
+            for name in self.local_tools:
+                print(f"  {name}  (built-in)")
             if not self.cfg.tools:
                 print(f"{DIM}{self.cfg.name} can't use tools, so they're off for it.{RESET}")
         elif cmd == "/think":
@@ -2316,6 +2441,10 @@ def main():
     if opts.dangerously_skip_permissions:
         print(f"{RED}[--dangerously-skip-permissions: every file change and command runs without asking, "
               f"including rm, sudo and git push, also after the model read web pages]{RESET}", file=sys.stderr)
+    try:
+        private_dir(DATA_DIR / "pictures")  # before the code server starts: it reads pictures there (mcp.json)
+    except OSError:
+        pass  # saving a picture reports it
     hub = McpHub(Path(opts.config).expanduser().resolve(), auto_approve=opts.yes,
                  skip_permissions=opts.dangerously_skip_permissions)
     try:
@@ -2325,6 +2454,7 @@ def main():
         sys.exit(f"error: {e}")
     finally:
         hub.close()
+        pictures.remove_private(DATA_DIR / "pictures")  # a private chat's pictures go with it
 
 
 if __name__ == "__main__":

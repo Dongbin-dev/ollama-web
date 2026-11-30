@@ -3,7 +3,7 @@
 No model, no network, and nothing outside a temporary folder: chats, notes, input history and undo
 copies go there, and /copy and notifications use fake pbcopy and osascript commands.
 
-    .venv/bin/python tests/run.py          # everything, about a minute
+    .venv/bin/python tests/run.py          # everything, about 6 minutes
     .venv/bin/python tests/run.py paste    # only tests whose name contains "paste"
 """
 
@@ -86,12 +86,15 @@ def fresh_dir(name):
     return path
 
 
-def mcp_config(data, web=False):
-    """MCP config with the real code server (root and undo copies in the test folder), and optionally the fake web one."""
+def mcp_config(data, web=False, pictures=False):
+    """MCP config with the real code server (root and undo copies in the test folder), and optionally the fake web
+    one; pictures: the code server can look at ollama-web's pictures, as mcp.json lets it."""
     root = data / "root"
     root.mkdir(exist_ok=True)
     servers = {"code": {"command": PYTHON, "args": [str(PROJECT / "servers" / "code.py"), str(root),
                                                      "--undo-dir", str(data / "undo")], "inheritEnv": True}}
+    if pictures:
+        servers["code"]["args"] += ["--images-only", str(data / "pictures")]
     if web:
         servers = {"web": {"command": PYTHON, "args": [str(HERE / "fake_web.py")]}, **servers}
     path = data / "mcp.json"
@@ -129,8 +132,11 @@ def fake_bin():
         (bin_dir / "claude").write_text(FAKE_CLAUDE.format(calls=TMP / "claude-calls.txt"))
         for f in bin_dir.iterdir():
             f.chmod(0o755)
-    # AI_SANDBOX_ACTIVE=1: run `claude` directly (the fake one), never the real ai-sandbox.
-    return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "AI_SANDBOX_ACTIVE": "1"}
+    # AI_SANDBOX_ACTIVE=1: run `claude` directly (the fake one), never the real ai-sandbox. Not INSIDE_EMACS, even
+    # when the tests run in a vterm: the chat would ask Emacs to show the tests' pictures.
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "AI_SANDBOX_ACTIVE": "1"}
+    env.pop("INSIDE_EMACS", None)
+    return env
 
 
 def ollama_web_cmd(data, *args):
@@ -143,14 +149,15 @@ def one_shot(data, *args, stdin=None):
     return res.returncode, re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", res.stdout + res.stderr)
 
 
-def session(data, steps, *args, cwd=None):
-    """Run an interactive session in a pseudo-terminal (in folder cwd): steps are (text, seconds to wait after
-    sending it). Returns (exit status or None, the output with escape codes removed)."""
+def session(data, steps, *args, cwd=None, env=None):
+    """Run an interactive session in a pseudo-terminal (in folder cwd, with env added to its environment): steps
+    are (text, seconds to wait after sending it). Returns (exit status or None, the output with escape codes
+    removed)."""
     pid, fd = pty.fork()
     if pid == 0:
         if cwd:
             os.chdir(cwd)
-        os.execve(PYTHON, ollama_web_cmd(data, *args), fake_bin())
+        os.execve(PYTHON, ollama_web_cmd(data, *args), {**fake_bin(), **(env or {})})
     fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
     out = b""
     for text, wait in steps:
@@ -173,6 +180,28 @@ def session(data, steps, *args, cwd=None):
         os.waitpid(pid, 0)
     text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out.decode(errors="replace")).replace("\r", "\n")
     return (os.waitstatus_to_exitcode(status) if done else None), text
+
+
+class WebServer:
+    """A local web server for the files in folder, on a free port; .url is its address."""
+
+    def __init__(self, folder):
+        import http.server, threading
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=str(folder), **kwargs)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
 
 
 STARTUP = ("", 3.5)  # MCP servers and the warm-up
@@ -301,6 +330,37 @@ def code_server_loose_names():
         check(False, "a loose match that is a symlink out of the root is refused")
     except c.ToolError:
         pass
+
+
+@test
+def svg_files_are_pictures():
+    # An SVG is drawn for the model wherever it can look at images, and read_file still reads its text.
+    import ollama_web as o
+    root, desk = fresh_dir("svgroot"), fresh_dir("svgdesk")
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><defs><marker id="m"/></defs>'
+           '<rect width="200" height="100" fill="white"/></svg>')
+    (root / "drawing.svg").write_text(svg)
+    (root / "broken.svg").write_text("not svg")
+    (desk / "d.svg").write_text(svg.replace("<defs><marker id=\"m\"/></defs>", ""))
+    (desk / "notes.txt").write_text("private")
+    c = code_server(root, "--images-only", str(desk))
+    check("<marker" in c.read_file("drawing.svg"), "read_file reads an SVG's text")
+    text, image = c.read_image("drawing.svg")
+    check(text == "drawing.svg: drawn at 1024x512; its <marker>s (e.g. arrowheads) aren't drawn here"
+          and image.data.startswith(b"\x89PNG"), f"read_image draws it, and says what it can't draw: {text}")
+    listing = c.list_dir(str(desk))
+    check("d.svg" in listing and "notes.txt" not in listing, f"an images-only folder shows its SVGs: {listing}")
+    check(c.read_image(f"{desk}/d.svg")[0].endswith("d.svg: drawn at 1024x512"), "and they can be looked at")
+    part = c.read_image("drawing.svg", "0,0,100,100")[0]
+    check(part.startswith("drawing.svg: drawn at 1024x512; showing 0,0 to 100,100, enlarged 8x"), part)
+    try:
+        c.read_image("broken.svg")
+        check(False, "a broken SVG is refused")
+    except c.ToolError as e:
+        check("couldn't draw the SVG" in str(e), str(e))
+    check(o.attachable_paths(f"look at {root}/drawing.svg") == [root / "drawing.svg"], "an SVG named in a message")
+    data, _, note = o.load_image(root / "drawing.svg")
+    check(data.startswith(b"\x89PNG") and note.startswith("drawn at 1024x512"), "and attached drawn")
 
 
 @test
@@ -861,6 +921,189 @@ def read_image_region_scratch():
     os.utime(project / "main.c", (time.time() - 30 * 86400,) * 2)
     c = code_server(root, "--scratch", str(project))
     check(c.SCRATCH is None and (project / "main.c").exists(), "a folder that isn't a scratch folder is left alone")
+
+
+FAKE_DOT = """#!/bin/sh
+# Graphviz's dot -Tsvg, faked: a fixed drawing, or for a graph with "oops" in it, dot's error.
+input=$(cat)
+case "$input" in
+  *oops*) echo "Error: <stdin>: syntax error in line 1 near 'oops'" >&2; exit 1 ;;
+esac
+echo '<svg xmlns="http://www.w3.org/2000/svg" width="89pt" height="116pt" viewBox="0 0 89 116"><ellipse cx="44" cy="58" rx="30" ry="18" fill="none" stroke="black"/></svg>'
+"""
+
+
+@test
+def pictures_drawn_and_from_the_web():
+    import contextlib, io, struct
+    import ollama_web as o
+    import pictures as p
+    # SVG checks, before anything is saved
+    check(p.svg_problem('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>') is None, "a good SVG")
+    check("valid XML" in p.svg_problem("<svg><rect></svg>"), "broken XML")
+    check("one <svg> element" in p.svg_problem('<g width="1" height="1"/>'), "not an SVG")
+    check("width and height" in p.svg_problem('<svg xmlns="http://www.w3.org/2000/svg"/>'), "no size")
+    # a page's pictures: its main one first, addresses made whole, icons and inline data left out, no repeats
+    page = ('<meta property="og:image" content="/big.jpg"><img src="a/chart.png" alt="A  chart"><img src="i.png" '
+            'width="16" height="16"><img src="data:image/png;base64,xx"><img src="a/chart.png"><img data-src="lazy.webp">')
+    check(p.page_pictures(page, "https://example.com/x/page.html") == [
+        ("the page's main picture", "https://example.com/big.jpg"), ("A chart", "https://example.com/x/a/chart.png"),
+        ("lazy.webp", "https://example.com/x/lazy.webp")], f"a page's pictures: {p.page_pictures(page, 'https://e.com/')}")
+    folder = fresh_dir("names")
+    first, second = p.new_path(folder, "Home network!", ".svg"), None
+    first.write_text("x")
+    second = p.new_path(folder, "Home network!", ".svg")
+    check(first.name.endswith("-home-network.svg") and second.name.endswith("-home-network-2.svg"),
+          f"named by time and title, never over another: {first.name}, {second.name}")
+    check(p.new_path(folder, "???", ".png").name.endswith("-picture.png"), "a title with no letters")
+    inside = os.environ.pop("INSIDE_EMACS", None)  # the tests may run in a vterm
+    try:
+        check(p.emacs_request(first) == "", "outside Emacs's vterm, Emacs isn't asked")
+    finally:
+        if inside is not None:
+            os.environ["INSIDE_EMACS"] = inside
+    shown = io.StringIO()
+    with contextlib.redirect_stdout(shown):
+        check(o.show_picture(first, False) == f"Shown to the user as {first}.",
+              "a model that can't see images is told it was shown, and where")
+    check(f"[picture: {first}]" in shown.getvalue(), f"the user sees where it is: {shown.getvalue()}")
+    check(o.run_draw_diagram({"dot": "digraph { a -> b }"}, True, None).startswith("Error: Graphviz isn't installed"),
+          "without Graphviz, a graph is refused")
+    check("dot" not in o.draw_tool(None)["function"]["parameters"]["properties"]
+          and "dot" in o.draw_tool("/bin/dot")["function"]["parameters"]["properties"],
+          "draw_diagram takes a graph only when Graphviz is installed")
+    # in a chat in Emacs's vterm: the picture is saved, Emacs is asked to show it, and the model sees it too;
+    # with Graphviz, a graph is laid out by dot
+    dot_dir = fresh_dir("dotbin")
+    (dot_dir / "dot").write_text(FAKE_DOT)
+    (dot_dir / "dot").chmod(0o755)
+    vterm = {"INSIDE_EMACS": "vterm", "PATH": f"{dot_dir}:{fake_bin()['PATH']}"}
+    data = fresh_dir("draw")
+    start = len(OLLAMA.requests())
+    _, out = session(data, [STARTUP, ("drawme\r", 3.5), ("readback\r", 3), ("drawbad\r", 2.5), ("drawdot\r", 3.5),
+                            BYE], "--config", str(mcp_config(data, pictures=True)), env=vterm)
+    saved = sorted((data / "pictures").glob("*"), key=lambda f: f.stat().st_mtime_ns)
+    check([f.name[20:] for f in saved] == ["home-network.svg", "graph.svg"], f"only the good drawings are saved: {saved}")
+    check("<ellipse" in saved[1].read_text(), "a graph is drawn by Graphviz")
+    names = [r["tool_names"] for r in OLLAMA.requests()[start:]]
+    check(names and all("draw_diagram" in n and "show_web_picture" not in n for n in names),
+          f"without a server that reads the web, no web picture tool: {names}")
+    check(f'\x1b]51;Eollama-web-show-picture "{saved[0]}"\x1b\\' in out, f"Emacs is asked to show it: {out[-600:]!r}")
+    tool_texts = [m["content"] for c in (data / "chats").glob("*.json") for m in json.loads(c.read_text())["messages"]
+                  if m["role"] == "tool"]
+    check("[picture: " in out and f"Shown to the user as {saved[0]} (drawn at 1024x512); this is what they see. If a "
+          "label overlaps or is cut off, draw it again with a fix." in tool_texts,
+          f"the user sees where it is, the model that it was shown and where: {tool_texts}")
+    # Looking again gets the same image, which the chat already has; a refused read would be an error.
+    check("[Identical image already in this conversation; see above.]" in tool_texts,
+          f"the model can look at its drawing again: {tool_texts}")
+    code_args = json.loads((PROJECT / "mcp.json").read_text())["mcpServers"]["code"]["args"]
+    check(code_args[code_args.index("--images-only") + 1:][:2] == ["~/Desktop", "~/.ollama_web/pictures"],
+          f"mcp.json lets the code server look at the pictures: {code_args}")
+    after = [r for r in OLLAMA.requests() if r["msgs"] and r["msgs"][-1][0] == "tool" and r["msgs"][-2][0] == "assistant"]
+    check(any(r["images"] == 1 for r in after), "the model gets the drawing back as an image")
+    check("TOOL RESULT Error: the SVG isn't valid XML" in out, f"a broken SVG goes back to the model: {out[-400:]}")
+    # a chat that isn't saved (/private) keeps its pictures only while ollama-web runs; one killed leaves its own
+    data = fresh_dir("private")
+    for pid in (999_999, os.getpid()):  # an ollama-web that was killed; one that still runs
+        (data / "pictures" / f"private-{pid}").mkdir(parents=True)
+        (data / "pictures" / f"private-{pid}" / "x.svg").write_text("x")
+    _, private_out = session(data, [STARTUP, ("drawme\r", 3.5), BYE], "--config", str(mcp_config(data)), "--private")
+    check(f"[picture: {data}/pictures/private-" in private_out, f"saved apart: {private_out[-300:]}")
+    check([f.parent.name for f in (data / "pictures").rglob("*.svg")] == [f"private-{os.getpid()}"],
+          f"gone when ollama-web ends, with a killed one's: {list((data / 'pictures').rglob('*'))}")
+    drawn, _, note = o.load_image(saved[0])
+    check(struct.unpack(">II", drawn[16:24]) == (1024, 512), f"drawn at 1024 px for the model: {note}")
+    check("Graphviz couldn't read the graph: Error: <stdin>: syntax error" in
+          o.run_draw_diagram({"dot": "digraph { oops"}, True, str(dot_dir / "dot")), "Graphviz's error")
+    # a picture from the web: shown and seen; a page lists its pictures; anything else is refused
+    site = fresh_dir("site")
+    (site / "pic.png").write_bytes(png(60, 40))
+    (site / "page.html").write_text('<html><body><img src="pic.png" alt="A chart"><img src="dot.png" width="8"></body></html>')
+    (site / "notes.txt").write_text("hello")
+    web = WebServer(site)
+    try:
+        data = fresh_dir("webpic")
+        steps = [STARTUP, (f"webpic {web.url}/pic.png\r", 3.5), (f"webpic {web.url}/page.html\r", 2),
+                 (f"webpic {web.url}/notes.txt\r", 2), (f"webpic {web.url}/missing.png\r", 2), BYE]
+        _, out = session(data, steps, "--config", str(mcp_config(data, web=True)), env=vterm)
+        saved = list((data / "pictures").glob("*"))
+        check(len(saved) == 1 and saved[0].name.endswith("-pic.png") and saved[0].read_bytes() == png(60, 40),
+              f"the picture is saved as it came: {saved}")
+        tool_texts = [m["content"] for c in (data / "chats").glob("*.json")
+                      for m in json.loads(c.read_text())["messages"] if m["role"] == "tool"]
+        check(f'ollama-web-show-picture "{saved[0]}"' in out
+              and f"Shown to the user as {saved[0]} (60x40); this is what they see." in tool_texts,
+              f"shown in Emacs and to the model: {out[-800:]} {tool_texts}")
+        check("TOOL RESULT That's a web page, not a picture." in out, f"a page isn't a picture: {out[-800:]}")
+        listed = o.run_show_web_picture({"url": f"{web.url}/page.html"}, True)
+        check(listed.endswith(f"again with one):\n- A chart: {web.url}/pic.png"), f"a page lists its pictures: {listed}")
+        check("TOOL RESULT Error: " in out and "is text/plain, not a picture" in out, f"a text file is refused: {out[-600:]}")
+        check("HTTP 404" in out, f"a missing picture's error: {out[-400:]}")
+        chat = max((data / "chats").glob("*.json"), key=lambda f: f.stat().st_mtime)
+        check(json.loads(chat.read_text())["web_seen"], "a web picture counts as web content (--yes pauses)")
+    finally:
+        web.close()
+
+
+EMACS_PICTURES = r"""
+(require 'cl-lib)
+(add-to-list 'load-path (car (file-expand-wildcards (expand-file-name "~/.emacs.d/elpa/vterm-*"))))
+(add-to-list 'load-path (expand-file-name "emacs" project))
+(require 'ollama-web)
+(setq ollama-web-pictures-directory (file-name-as-directory (expand-file-name "pics" dir))
+      ollama-web-picture-viewer (expand-file-name "viewer" dir))
+(defun pic (name) (expand-file-name name ollama-web-pictures-directory))
+(defun viewed () (let ((f (expand-file-name "viewed" dir)))
+                   (and (file-exists-p f) (with-temp-buffer (insert-file-contents f) (split-string (buffer-string) "
+" t)))))
+(defun say (&rest what) (princ (format "%S
+" what)))
+;; With image support: a window beside the chat that keeps the cursor, reused for the next picture.
+(cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t))
+          ((symbol-function 'image-mode) (lambda () (setq major-mode 'image-mode))))
+  (switch-to-buffer (get-buffer-create "*chat*"))
+  (vterm--eval (format "ollama-web-show-picture %S" (pic "a.svg")))
+  (let ((w (get-buffer-window (get-file-buffer (pic "a.svg")))))
+    (vterm--eval (format "ollama-web-show-picture %S" (pic "b.png")))
+    (say 'beside (and w (not (eq w (selected-window)))) 'reused (eq w (get-buffer-window (get-file-buffer (pic "b.png"))))
+         'chat (buffer-name (window-buffer (selected-window))) 'windows (length (window-list)))))
+;; Outside the folder or not a picture: refused. In a real vterm, a picture the chat shows: in batch Emacs (no
+;; images, like a terminal) the viewer program shows it.
+(vterm--eval (format "ollama-web-show-picture %S" (expand-file-name "other.png" dir)))
+(vterm--eval (format "ollama-web-show-picture %S" (pic "../other.png")))
+(vterm--eval (format "ollama-web-show-picture %S" (pic "notes.txt")))
+(setq vterm-shell (format "%s -c 'import sys; sys.path.insert(0, %S); import pictures; print(pictures.emacs_request(%S) + \"shown\"); import time; time.sleep(3)'"
+                          python project (pic "b.png")))
+(vterm "*t*")
+(let ((deadline (+ (float-time) 15)))
+  (while (and (null (viewed)) (< (float-time) deadline))
+    (accept-process-output nil 0.2)))
+(sleep-for 0.5)
+(say 'viewed (viewed))
+"""
+
+
+@test
+def emacs_shows_pictures_beside_the_chat():
+    emacs = shutil.which("emacs") or "/Applications/Emacs.app/Contents/MacOS/Emacs"
+    if not os.access(emacs, os.X_OK) or not list(Path("~/.emacs.d/elpa").expanduser().glob("vterm-*")):
+        print("      (skipped: needs Emacs with the vterm package)")
+        return
+    d = fresh_dir("emacs")
+    (d / "pics").mkdir()
+    for name in ("pics/a.svg", "pics/b.png", "other.png"):
+        (d / name).write_bytes(png(4, 4))
+    (d / "pics" / "notes.txt").write_text("x")
+    (d / "viewer").write_text(f'#!/bin/sh\necho "$@" >> {d}/viewed\n')
+    (d / "viewer").chmod(0o755)
+    setup = f"(setq project {str(PROJECT)!r} dir {str(d)!r} python {PYTHON!r})".replace("'", '"')
+    res = subprocess.run([emacs, "-Q", "--batch", "--eval", setup, "--eval", f"(progn {EMACS_PICTURES})"],
+                         capture_output=True, text=True, timeout=60, env={**os.environ, "INSIDE_EMACS": ""})
+    out = res.stdout + res.stderr
+    check('(beside t reused t chat "*chat*" windows 2)' in out,
+          f"the picture shows beside the chat, which keeps the cursor: {out[-600:]}")
+    check(f'(viewed ("{d}/pics/b.png"))' in out, f"only the chat's picture reaches the viewer: {out[-600:]}")
 
 
 @test
