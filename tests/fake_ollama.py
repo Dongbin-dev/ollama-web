@@ -10,6 +10,8 @@ Replies depend on the last user message:
   slow               waits 3 s first             Summarize...   a summary (/compact)
   flaky              works, then fails the next time (for /retry)
   badimage           read_image pic.png, then fails like Ollama on an image it can't decode
+  editme, editslow   write_file made.txt, after the "say why" step; editslow's done-check takes 6 s
+  editboom           write_file made.txt, then fails at the "say why" step
   helpme             asks ask_helper (task "COUNT FILES"); the helper's chat ("COUNT FILES") lists the dir, then
                      "HELPER FOUND ...", and the main model answers "MAIN GOT " + the helper's tool result
   replay:PATH        streams the text of the file PATH
@@ -112,7 +114,7 @@ class H(BaseHTTPRequestHandler):
             call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
             line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
         if msgs[-1]["role"] == "tool":
-            if first_user == "editme":  # a change: ollama-web first asks why, then lets it run
+            if first_user in ("editme", "editslow"):  # a change: ollama-web first asks why, then lets it run
                 if "not run yet" in last:
                     call = {"function": {"name": "write_file", "arguments": {"path": "made.txt", "content": "hi\n"}}}
                     line({"message": {"role": "assistant", "content": "BECAUSE made.txt is missing.", "tool_calls": [call]}})
@@ -144,14 +146,20 @@ class H(BaseHTTPRequestHandler):
                 line({"message": {"role": "assistant", "content": "PLANNED " + last.replace("\n", " | ")[:60]}}); return done()
             if first_user == "badplan":
                 line({"message": {"role": "assistant", "content": "BADPLAN " + last.replace("\n", " | ")[:60]}}); return done()
+            if first_user == "editboom":  # fails at the step after "say why first": nothing ran
+                line({"error": "runner crashed before the change"}); return
             if first_user == "tool-then-boom":
                 line({"error": "runner crashed after the tool ran"}); return
             line({"message": {"role": "assistant", "content": "TOOL RESULT " + last.replace("\n", " | ")[:100]}}); return done()
         if msgs[-1]["role"] == "user" and "before you finish" in last:  # ollama-web asks for the check
+            if any(m["role"] == "user" and m["content"] == "editslow" for m in msgs):
+                time.sleep(6)  # a check that takes a while (Ctrl-C stops it)
             line({"message": {"role": "assistant", "content": "CHECKED made.txt"}}); return done()
-        if last in ("websearch", "tool-then-boom", "bigtool", "bigtool2", "bigtool3", "bigtool4", "badimage", "listlib", "manytools", "editme"):
+        if last in ("websearch", "tool-then-boom", "bigtool", "bigtool2", "bigtool3", "bigtool4", "badimage", "listlib", "manytools", "editme", "editslow", "editboom"):
             calls = {"websearch": {"name": "fake_fetch", "arguments": {"url": "https://example.com"}},
                      "editme": {"name": "write_file", "arguments": {"path": "made.txt", "content": "hi\n"}},
+                     "editslow": {"name": "write_file", "arguments": {"path": "made.txt", "content": "hi\n"}},
+                     "editboom": {"name": "write_file", "arguments": {"path": "made.txt", "content": "hi\n"}},
                      "manytools": {"name": "list_dir", "arguments": {"path": "."}},
                      "listlib": {"name": "list_dir", "arguments": {"path": "lib"}},
                      "badimage": {"name": "read_image", "arguments": {"path": "pic.png"}},

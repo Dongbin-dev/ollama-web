@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
@@ -43,6 +44,25 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+
+def _true_case(p, start=None):
+    """p (absolute, symlinks resolved) with each part after start named as on disk. macOS disks ignore case (and
+    Unicode forms), so 'src/main.py' opens Src/Main.py; but git, grep's pathspecs and the instruction-file blocks
+    compare names exactly, and found nothing for it."""
+    out = start or Path(p.anchor)
+    for part in p.parts[len(out.parts):]:
+        try:
+            names = os.listdir(out)
+        except OSError:  # e.g. not there yet (a folder write_file creates), or no permission
+            names = []
+        if names and part not in names:
+            key = unicodedata.normalize("NFC", part).casefold()
+            same = [n for n in names if unicodedata.normalize("NFC", n).casefold() == key]
+            part = same[0] if len(same) == 1 else part
+        out = out / part
+    return out
+
+
 _ap = argparse.ArgumentParser(add_help=False)
 _ap.add_argument("root", nargs="?", default="~/code")
 _ap.add_argument("--read-only", nargs="*", default=[])
@@ -50,14 +70,15 @@ _ap.add_argument("--images-only", nargs="*", default=[])
 _ap.add_argument("--undo-dir")
 _ap.add_argument("--scratch")
 _opts, _ = _ap.parse_known_args()
-ROOT = Path(_opts.root).expanduser().resolve()
+_folder = lambda a: _true_case(Path(a).expanduser().resolve())
+ROOT = _folder(_opts.root)
 # Folders the file tools may read but never write, e.g. ~/Desktop for screenshots.
-READ_ONLY = [p for p in (Path(a).expanduser().resolve() for a in _opts.read_only) if p.is_dir() and p != ROOT]
+READ_ONLY = [p for p in map(_folder, _opts.read_only) if p.is_dir() and p != ROOT]
 # Read-only folders where the file tools see only images and folders: no documents, no searching file contents.
-IMAGES_ONLY = [p for p in (Path(a).expanduser().resolve() for a in _opts.images_only) if p.is_dir() and p != ROOT]
+IMAGES_ONLY = [p for p in map(_folder, _opts.images_only) if p.is_dir() and p != ROOT]
 READ_ONLY = [p for p in READ_ONLY if p not in IMAGES_ONLY] + IMAGES_ONLY
 UNDO_DIR = Path(_opts.undo_dir).expanduser() if _opts.undo_dir else None
-SCRATCH = Path(_opts.scratch).expanduser().resolve() if _opts.scratch else None
+SCRATCH = _folder(_opts.scratch) if _opts.scratch else None
 if SCRATCH and ROOT not in SCRATCH.parents:
     SCRATCH = None  # the file tools must be able to read and write it
 SCRATCH_DAYS = 7
@@ -133,7 +154,9 @@ def _clean_scratch():
             if p == SCRATCH / SCRATCH_MARK:
                 continue
             try:
-                if p.lstat().st_mtime >= cutoff:
+                st = p.lstat()
+                # ctime too: when it came here. tar, unzip and cp -p give a file its original, older mtime.
+                if max(st.st_mtime, st.st_ctime) >= cutoff:
                     continue
                 if p.is_dir() and not p.is_symlink():
                     p.rmdir()  # only once it's empty
@@ -206,9 +229,16 @@ def _rel(p):
     return str(p.relative_to(ROOT)) if ROOT in p.parents else _tilde(p)
 
 
-def _resolve(path):
+def _on_disk(path):
+    """The absolute path for a path the model gave: symlinks followed (so they can't escape the folders), and each
+    name spelled as on disk (_true_case)."""
     p = Path(os.path.expanduser(path or "."))
-    p = (p if p.is_absolute() else ROOT / p).resolve()  # resolve() follows symlinks, so they can't escape
+    p = (p if p.is_absolute() else ROOT / p).resolve()
+    return _true_case(p, _root_of(p))
+
+
+def _resolve(path):
+    p = _on_disk(path)
     if not _root_of(p):
         allowed = ", ".join(_tilde(r) for r in (ROOT, *READ_ONLY))
         raise ToolError(f"{path}: outside the folders you can read ({allowed})")
@@ -559,8 +589,7 @@ WRITES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent
 
 def _writable(path):
     """Like _resolve, but the file may not exist yet; never inside .git or a secrets file."""
-    p = Path(os.path.expanduser(path or "."))
-    p = (p if p.is_absolute() else ROOT / p).resolve()
+    p = _on_disk(path)
     if ROOT not in p.parents:
         raise ToolError(f"{path}: {'read-only' if _root_of(p) else 'outside ' + str(ROOT)}; "
                         f"files can only be changed under {ROOT}")
@@ -788,6 +817,7 @@ def _save_undo(change):
         backup = f"{stamp}.bak"
         (UNDO_DIR / backup).write_bytes(change.old.encode("utf-8"))
     entry = {"time": time.time(), "path": str(change.path), "backup": backup,
+             "session": os.environ.get("OLLAMA_WEB_SESSION", ""),  # the ollama-web that made it: its /undo
              "after_sha256": hashlib.sha256(change.new.encode("utf-8")).hexdigest()}
     log = UNDO_DIR / "log.jsonl"
     lines = (log.read_text().splitlines() if log.exists() else []) + [json.dumps(entry)]

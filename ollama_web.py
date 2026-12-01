@@ -65,6 +65,7 @@ except ImportError:
 HERE = Path(__file__).resolve().parent
 LOG_DIR = HERE / "logs"
 DATA_DIR = Path("~/.ollama_web").expanduser()  # owner-only: chats hold whatever you and the tools saw
+SESSION = uuid.uuid4().hex  # this ollama-web's: servers/code.py tags the undo copies it saves with it
 HISTORY_FILE = DATA_DIR / "history"  # your messages, for ↑ in later sessions
 CHATS_DIR = DATA_DIR / "chats"  # one JSON file per conversation, for --resume and /resume
 # A chat's ID is its file's name: a UUID like Claude Code's session IDs (or, for chats saved before IDs, the time
@@ -104,6 +105,7 @@ PASSTHROUGH_ENV = (
     "http_proxy", "https_proxy", "no_proxy", "all_proxy",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
     "OLLAMA_API_KEY",  # servers/web.py searches with Ollama's web search API when it's set
+    "OLLAMA_WEB_SESSION",  # servers/code.py tags its undo copies with it (/undo)
 )
 
 
@@ -131,9 +133,21 @@ def tool_result(result):
     if not parts and result.structured_content is not None:
         parts.append(json.dumps(result.structured_content, ensure_ascii=False))
     text = "\n".join(parts) or (f"{len(images)} image(s) attached." if images else "(no output)")
-    if len(text) > MAX_TOOL_RESULT_CHARS:  # a huge listing would overflow the context and take minutes to read
-        text = text[:MAX_TOOL_RESULT_CHARS] + f"\n...[truncated: {len(text):,} chars total; ask for less]"
-    return (f"Error: {text}" if result.is_error else text), images
+    return (f"Error: {text}" if result.is_error else text), images  # answer() cuts it to MAX_TOOL_RESULT_CHARS
+
+
+def cap_result(text):
+    """A tool result cut to MAX_TOOL_RESULT_CHARS (a huge listing would overflow the context and take minutes to
+    read), keeping its folder instructions whole: a cut block has no end, and its start would pass for one the
+    chat already has. Run after instruction_files.drop_known, so known blocks don't take the room."""
+    if len(text) <= MAX_TOOL_RESULT_CHARS:
+        return text
+    kept = "".join(m.group(0) for m in instruction_files.BLOCK.finditer(text))
+    body = instruction_files.BLOCK.sub("", text)
+    room = max(MAX_TOOL_RESULT_CHARS - len(kept), MAX_TOOL_RESULT_CHARS // 2)
+    if len(body) > room:
+        body = body[:room] + f"\n...[truncated: {len(body):,} chars total; ask for less]"
+    return body + kept
 
 
 # Characters that reorder text on screen (bidi controls, as in "Trojan Source" attacks).
@@ -237,6 +251,7 @@ class McpHub:
         # Tools that read from outside this computer (web_search, web_fetch: read-only and open-world). Once
         # their results are in the chat, a page could be steering the model, so --yes pauses (web_seen).
         self.outside_reads = set()
+        self.open_world = set()  # tools that change things and may reach the internet (run_command)
         self.local_changes = set()  # tools that change files here (edit_file, write_file); not run_command
         self.web_seen = False
         self._questions = queue.Queue()  # servers' questions for the user, answered on the main thread
@@ -325,6 +340,8 @@ class McpHub:
             self.read_only[name] = bool(tool.annotations and tool.annotations.read_only_hint)
             if self.read_only[name] and tool.annotations.open_world_hint is not False:
                 self.outside_reads.add(name)
+            elif not self.read_only[name] and not (tool.annotations and tool.annotations.open_world_hint is False):
+                self.open_world.add(name)
             if tool.annotations and tool.annotations.read_only_hint is False and tool.annotations.open_world_hint is False:
                 self.local_changes.add(name)
             self.tools.append({
@@ -910,6 +927,9 @@ BEFORE_CHANGE = ("[ollama-web: not run yet. Before your first change for this re
 DONE_CHECK = ("[ollama-web: before you finish: for each change you made for this request, name the check that shows "
               "it works: a test or run that would have failed without it, and its result. If a change has none, run "
               "one now, or say plainly that it is unchecked.]")
+TOOLS_OFF = "Tools are off for this: write your answer from the text you have."  # the result of a refused call
+# A call of a tool that may reach the internet (run_command) that looks like it fetches a page: web content.
+FETCHES = re.compile(r"https?://|\b(curl|wget)\b")
 
 # A local tool ollama-web runs itself (not an MCP server): the model keeps a task's plan so it survives compaction.
 PLAN_STATUSES = ("todo", "doing", "done")
@@ -1193,7 +1213,7 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
         if tools_off:
             for call in tool_calls:
                 messages.append({"role": "tool", "tool_name": call["function"]["name"],
-                                 "content": "Tools are off for this: write your answer from the text you have."})
+                                 "content": TOOLS_OFF})
             refused += 1
             if refused >= 2:
                 print(f"{DIM}[the model kept asking for tools; stopped]{RESET}")
@@ -1224,23 +1244,28 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             shown = shown if len(shown) <= 300 else shown[:300] + "…"  # e.g. a whole file for write_file
             print(f"{DIM}{prefix}[{visible(fn['name'])}] {visible(shown)}{RESET}")
             calls.append((fn["name"], args))
-        pending = [i for i in range(len(calls)) if i not in results]
-        if local_tools:
-            # Local tools (ollama-web's own, e.g. update_plan) run here, before the MCP hub runs the rest.
-            for i in pending:
-                if calls[i][0] in local_tools:
-                    try:
-                        result = local_tools[calls[i][0]](calls[i][1])
-                    except OllamaError:  # ask_helper's model failed: so would the next step of this answer
-                        raise
-                    except Exception as e:  # e.g. a picture cut off mid-download: the model is told, the answer goes on
-                        result = f"Error: {calls[i][0]} failed: {describe(e)}"
-                    results[i] = result if isinstance(result, tuple) else (result, [])
-            pending = [i for i in pending if i not in results]
-        for i, result in zip(pending, hub.call_tools([calls[i] for i in pending])):
-            results[i] = result
+        # In the order the model asked for them, so e.g. ask_helper reads a file after the edit_file before it:
+        # local tools (ollama-web's own, e.g. update_plan) run here, and the MCP hub runs each stretch of the
+        # others (read-only ones at the same time).
+        stretch = []
+        for i in [*(i for i in range(len(calls)) if i not in results), None]:
+            if i is not None and not (local_tools and calls[i][0] in local_tools):
+                stretch.append(i)
+                continue
+            for k, result in zip(stretch, hub.call_tools([calls[k] for k in stretch]) if stretch else []):
+                results[k] = result
+            stretch = []
+            if i is None:
+                break
+            try:
+                result = local_tools[calls[i][0]](calls[i][1])
+            except OllamaError:  # ask_helper's model failed: so would the next step of this answer
+                raise
+            except Exception as e:  # e.g. a picture cut off mid-download: the model is told, the answer goes on
+                result = f"Error: {calls[i][0]} failed: {describe(e)}"
+            results[i] = result if isinstance(result, tuple) else (result, [])
         added = 0
-        for i, (name, _) in enumerate(calls):
+        for i, (name, args) in enumerate(calls):
             text, images = results[i]
             # An image the model already has (e.g. attached by the user) costs ~500+ tokens to re-read.
             seen = {img for m in messages for img in m.get("images", ())}
@@ -1248,13 +1273,14 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             if images and not new_images:
                 text = "[Identical image already in this conversation; see above.]"
             # A folder's instructions, once per chat. (Web pages could fake one, so they don't count as having it.)
-            text = instruction_files.drop_known(text, [m for m in messages if m["role"] == "system" or (
-                m["role"] == "tool" and m.get("tool_name") not in hub.outside_reads)])
+            text = cap_result(instruction_files.drop_known(text, [m for m in messages if m["role"] == "system" or (
+                m["role"] == "tool" and m.get("tool_name") not in hub.outside_reads)]))
             message = {"role": "tool", "tool_name": name, "content": text if images else dedupe_result(messages, text)}
             if new_images:
                 message["images"] = new_images
             messages.append(message)
-            if name in hub.outside_reads:
+            # Web content, which could be steering the model: --yes pauses. Also a page a command fetched (curl).
+            if name in hub.outside_reads or name in hub.open_world and FETCHES.search(json.dumps(args)):
                 hub.web_seen = True
             if name in hub.local_changes and not text.startswith("Error"):  # a real change, not a declined one
                 changed = True
@@ -1626,6 +1652,7 @@ class Chat:
         self.pending_notes = []  # e.g. "[I undid ...]", added to the next message so the model knows
         self.plan = []  # the current task plan, kept by update_plan and carried through compaction
         self.claude_session = None  # the Claude Code conversation /claude continues
+        self.copies = []  # names of the full versions of this chat saved at compaction (_move_full_chat)
         self._listing = []  # the chats /resume showed last, for /resume N
         self._warming, self._notes = [], []
         self._configure(opts.model, capabilities, THINK_LEVELS[opts.think])
@@ -1732,8 +1759,9 @@ class Chat:
         """Add message and the model's answer to the chat, then save it.
 
         On an error or Ctrl-C: if tools already ran (files changed, commands ran), the turn is kept up to
-        their results and self.partial is set, so the model knows on "continue" and nothing runs twice.
-        Otherwise the exchange is dropped. The exception is raised either way.
+        their results and self.partial is set, so the model knows on "continue" and nothing runs twice. If it
+        came during the check after a finished answer (DONE_CHECK), the answer is kept. Otherwise the exchange
+        is dropped. The exception is raised either way.
         """
         turn_start = len(self.messages)
         self.messages.append(message)
@@ -1747,9 +1775,18 @@ class Chat:
                            think_at_checks=self.auto_think, local_tools=self.local_tools,
                            stop_at=self.opts.compact_at)
         except BaseException as e:
-            ran = [i for i in range(turn_start, len(self.messages)) if self.messages[i]["role"] == "tool"]
-            self.partial = bool(ran)
-            del self.messages[ran[-1] + 1 if ran else turn_start:]
+            turn = range(turn_start, len(self.messages))
+            check = next((i for i in turn if self.messages[i] == {"role": "user", "content": DONE_CHECK}), None)
+            # Results of tools that ran, not ollama-web's own stand-ins for calls it didn't run
+            ran = [i for i in turn if self.messages[i]["role"] == "tool"
+                   and self.messages[i]["content"] not in (BEFORE_CHANGE, TOOLS_OFF)]
+            if check is not None and not any(i > check for i in ran):
+                # The answer was done, and the user has read it: only its check goes, if no tool ran for it yet.
+                del self.messages[check:]
+                self.partial = False
+            else:
+                self.partial = bool(ran)
+                del self.messages[ran[-1] + 1 if ran else turn_start:]
             dropped = isinstance(e, OllamaError) and "image" in str(e).lower() and \
                 drop_unreadable_images(self.messages, turn_start)
             if dropped:
@@ -1757,7 +1794,7 @@ class Chat:
                       f"so it can go on]{RESET}")
             # The kept part counts, or the next context check is behind by every failed turn's tool results.
             self.tokens += sum(rough_tokens(m) for m in self.messages[turn_start:])
-            if ran or dropped:
+            if len(self.messages) > turn_start or dropped:
                 self.save()
             raise
         self.partial = False
@@ -1775,7 +1812,7 @@ class Chat:
                 self.path = CHATS_DIR / f"{uuid.uuid4()}.json"  # the chat's ID
             data = {"title": self.title[:200], "model": self.cfg.name, "tokens": self.tokens,
                     "web_seen": self.hub.web_seen, "claude_session": self.claude_session,
-                      "plan": self.plan, "messages": self.messages[1:]}
+                      "plan": self.plan, "copies": self.copies, "messages": self.messages[1:]}
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False))
             tmp.replace(self.path)
@@ -1789,6 +1826,7 @@ class Chat:
         self.partial, self.pending_notes, self.unsaved = False, [], self.private
         self.plan = data.get("plan", [])  # a plan survives compaction and resume; old chats have none
         self.claude_session = data.get("claude_session")
+        self.copies = list(data.get("copies", []))
         # Web content in it can steer the model, so --yes stays paused (the flag also survives /compact).
         self.hub.web_seen = bool(data.get("web_seen")) or any(
             m.get("role") == "tool" and m.get("tool_name") in self.hub.outside_reads for m in self.messages)
@@ -1808,7 +1846,9 @@ class Chat:
         if not self.saved_id():
             return
         try:
-            self.path.replace(CHATS_DIR / f"{uuid.uuid4()}.json")
+            full = CHATS_DIR / f"{uuid.uuid4()}.json"
+            self.path.replace(full)
+            self.copies.append(full.name)  # /private deletes it too
         except OSError as e:
             print(f"{DIM}[the full chat stays as {self.path.stem}, and this one gets a new ID: {describe(e)}]{RESET}")
             self.path = None
@@ -1960,18 +2000,26 @@ class Chat:
         if last is None or self.messages[last]["content"].startswith(SUMMARY_PREFIX):
             print("Nothing to retry yet.")
             return None
-        if any(m["role"] == "tool" and not self.hub.read_only.get(m.get("tool_name")) for m in self.messages[last:]):
-            print(f"{DIM}[the last answer changed files or ran commands; it may do that again, asking you first]{RESET}")
         message, previous = self.messages[last], self.messages[last:]
+        # A long answer of Claude Code's is rewritten with the tools off, as /claude does; a short one is Claude's own.
+        rewrite = message["content"].startswith(CLAUDE_ASKED)
+        if rewrite and CLAUDE_ANSWER not in message["content"]:
+            print("That answer is Claude Code's own; /claude TASK asks it again.")
+            return None
+        if any(m["role"] == "tool" and m["content"] not in (BEFORE_CHANGE, TOOLS_OFF) and m.get("tool_name") not in
+               self.local_tools and not self.hub.read_only.get(m.get("tool_name")) for m in previous):
+            print(f"{DIM}[the last answer changed files or ran commands; it may do that again, asking you first]{RESET}")
         del self.messages[last:]
         print(f"{DIM}[answering again: {shorten(message['content'], 80)}]{RESET}")
         think, auto = self.cfg.think, self.auto_think
         if arg == "think":
             self.cfg.think, self.auto_think = True, False
+        elif rewrite:
+            self.cfg.think, self.auto_think = False, False  # rewriting doesn't need thinking
         try:
-            return self._answer(message)
+            return self._answer(message, tools_off=rewrite)
         except BaseException:
-            if not self.partial:  # nothing ran: keep the previous answer rather than losing the exchange
+            if len(self.messages) <= last:  # nothing of the new answer was kept: keep the previous one
                 self.messages[last:] = previous
             raise
         finally:
@@ -2055,18 +2103,29 @@ class Chat:
         print(f"{DIM}[copied {what}: {len(text.splitlines())} lines]{RESET}")
 
     def undo(self):
-        """Put back what the model's last file change replaced (saved by servers/code.py --undo-dir)."""
+        """Put back what the model's last file change replaced (saved by servers/code.py --undo-dir): the last one
+        made in this ollama-web; if it made none, the last one of another, which it says."""
         log = UNDO_DIR / "log.jsonl"
-        entries = [line for line in (log.read_text().splitlines() if log.exists() else []) if line.strip()]
-        if not entries:
+        lines = [line for line in (log.read_text().splitlines() if log.exists() else []) if line.strip()]
+        entries = []
+        for line in lines:
+            try:
+                entries.append(json.loads(line))
+            except ValueError:
+                entries.append({})  # a damaged line: nothing to undo there
+        changes = [i for i, entry in enumerate(entries) if entry.get("path")]
+        if not changes:
             print("Nothing to undo.")
             return
-        entry = json.loads(entries[-1])
+        mine = [i for i in changes if entries[i].get("session") == SESSION]
+        index = (mine or changes)[-1]
+        entry = entries[index]
         path = Path(entry["path"])
         current = path.read_bytes() if path.exists() else None
         before = (UNDO_DIR / entry["backup"]).read_bytes() if entry.get("backup") else None
         when = f"{datetime.datetime.fromtimestamp(entry['time']):%b %d %H:%M}"
-        print(f"Last change: {tilde(path)} ({when}){'' if before is not None else ', which the model created'}")
+        elsewhere = "" if mine else " in another ollama-web (none in this one)"
+        print(f"Last change{elsewhere}: {tilde(path)} ({when}){'' if before is not None else ', which the model created'}")
         if current is not None and hashlib.sha256(current).hexdigest() != entry["after_sha256"]:
             print(f"{RED}[it was changed again since; undoing also removes those later changes]{RESET}")
         diff = difflib.unified_diff((current or b"").decode("utf-8", "replace").splitlines(),
@@ -2086,11 +2145,12 @@ class Chat:
             path.unlink(missing_ok=True)
         else:
             path.write_bytes(before)
-        log.write_text("".join(line + "\n" for line in entries[:-1]))
+        log.write_text("".join(line + "\n" for i, line in enumerate(lines) if i != index))
         if entry.get("backup"):
             (UNDO_DIR / entry["backup"]).unlink(missing_ok=True)
         verb = "deleted it again" if before is None else "put back how it was before"
-        self.pending_notes.append(f"[Note: I undid your last change to {path}: {verb}.]")
+        whose = "your last change" if mine else "a change made outside this chat"
+        self.pending_notes.append(f"[Note: I undid {whose} to {path}: {verb}.]")
         print(f"{DIM}[undone; the model is told with your next message]{RESET}")
 
     def export(self, arg):
@@ -2120,6 +2180,34 @@ class Chat:
         path.write_text("\n".join(lines))
         print(f"{DIM}[saved to {tilde(path.resolve())}]{RESET}")
 
+    def delete_saved(self):
+        """Delete what was saved of this chat: its file, the full versions kept when it was compacted, and the
+        pictures shown in them (those of a private chat go when ollama-web ends). Returns how many files went."""
+        texts = [m.get("content") or "" for m in self.messages]
+        files = [CHATS_DIR / name for name in self.copies]
+        for path in files:  # their pictures too
+            try:
+                texts += [m.get("content") or "" for m in json.loads(path.read_text()).get("messages", [])]
+            except (OSError, ValueError, AttributeError):
+                pass
+        folder = DATA_DIR / "pictures"
+        shown = re.compile(re.escape(tilde(folder)) + r"/[\w-]+\.(?:svg|png|jpe?g|gif|webp|heic|heif|tiff|bmp)\b")
+        for found in {Path(os.path.expanduser(m)) for text in texts for m in shown.findall(text)}:
+            files.append(found)
+            if found.suffix not in pictures.SHOWABLE:  # and the PNG copy shown for it
+                files.append(found.with_suffix(".png"))
+        removed = 0
+        for path in [self.path, *files] if self.path else files:
+            try:
+                path.unlink()
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                print(f"{DIM}[couldn't delete {tilde(path)}: {describe(e)}]{RESET}")
+        self.path, self.copies = None, []
+        return removed
+
     def set_private(self, arg):
         if arg not in ("", "on", "off"):
             print("usage: /private [on|off]")
@@ -2129,11 +2217,10 @@ class Chat:
         if self.history:
             self.history.private = private
         if private:
-            if self.path:
-                self.path.unlink(missing_ok=True)  # what was saved of this chat goes too
-                self.path = None
+            removed = self.delete_saved()  # what was saved of this chat goes too
             self.unsaved = True
-            print(f"{DIM}[private: this chat isn't saved and what you type isn't kept for ↑; /private off "
+            gone = f"; deleted what was saved of it ({removed} file{'s' if removed != 1 else ''})" if removed else ""
+            print(f"{DIM}[private: this chat isn't saved and what you type isn't kept for ↑{gone}; /private off "
                   f"ends it]{RESET}")
         else:
             # The whole chat stays private: saving it now would also save what was said in private.
@@ -2150,7 +2237,7 @@ class Chat:
             self.messages = [{"role": "system", "content": self._system()}]
             self.path, self.title, self.tokens, self.partial = None, "", 0, False
             self.hub.web_seen, self.unsaved, self.claude_session = False, self.private, None
-            self.plan = []
+            self.plan, self.copies = [], []
             self.warm_up()
         elif cmd == "/tools":
             for name, (server, _) in self.hub.routes.items():
@@ -2451,6 +2538,7 @@ def main():
         private_dir(DATA_DIR / "pictures")  # before the code server starts: it reads pictures there (mcp.json)
     except OSError:
         pass  # saving a picture reports it
+    os.environ["OLLAMA_WEB_SESSION"] = SESSION  # for the code server, which /undo's copies come from
     hub = McpHub(Path(opts.config).expanduser().resolve(), auto_approve=opts.yes,
                  skip_permissions=opts.dangerously_skip_permissions)
     try:

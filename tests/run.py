@@ -504,6 +504,30 @@ def edit_file_forgives_indentation():
 
 
 @test
+def paths_in_the_wrong_case_find_the_files():
+    # macOS disks ignore case, so src/main.py opened Src/Main.py; but git, grep and find_files compare names exactly
+    # and found nothing for it.
+    root = fresh_dir("case")
+    repo = root / "Repo"
+    (repo / "Src").mkdir(parents=True)
+    (repo / "Src" / "Main.py").write_text("print('hi')\n")
+    if not (root / "repo" / "src" / "main.py").exists():
+        return  # a disk that tells case apart: nothing to fix
+    git = lambda *a: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=T", "-c", "commit.gpgsign=false",
+                                     "-c", "core.hooksPath=/dev/null", *a], cwd=repo, check=True, capture_output=True)
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    (repo / "Src" / "Main.py").write_text("print('bye')\n")
+    c = code_server(root)
+    check("first" in c.git("log", "repo/src/main.py") and "print('bye')" in c.git("diff", "REPO/SRC"), "git log and diff")
+    check(c.grep("print", "repo/src").startswith("Repo/Src/Main.py:1:"), f"grep: {c.grep('print', 'repo/src')}")
+    check(c.find_files("*.py", "repo/SRC").splitlines() == ["Repo/Src/Main.py"], "find_files")
+    check(c.read_file("repo/src/main.py").startswith("Repo/Src/Main.py (lines 1-1 of 1)"), "read_file says its name")
+    check(c._writable("repo/src/main.py") == (repo / "Src" / "Main.py").resolve(), "edits name it as it is too")
+
+
+@test
 def web_extraction():
     import web
     parser = web._TextExtractor()
@@ -680,6 +704,7 @@ def run_command_live_output_cancel_quit_undo():
     import ollama_web as o
     data = fresh_dir("hub")
     hub = o.McpHub(mcp_config(data), auto_approve=True)
+    check(hub.open_world == {"run_command"}, f"run_command may reach the internet, the file tools don't: {hub.open_world}")
     pid_file = data / "pid"
 
     def alive():
@@ -1032,6 +1057,51 @@ def a_new_chat_is_saved_with_its_title():
 
 
 @test
+def private_deletes_what_was_saved_of_the_chat():
+    # /private deleted only the chat's file: the full chat kept when it was compacted, and its pictures, stayed.
+    data = fresh_dir("private-copies")
+    steps = [STARTUP, ("drawme\r", 3.5), ("bigtool\r", 5), ("/private\r", 2), BYE]
+    _, out = session(data, steps, "--config", str(mcp_config(data)), "--yes", "--compact-at", "1500")
+    left = [*(data / "chats").glob("*.json"), *(p for p in (data / "pictures").glob("*") if p.is_file())]
+    check("compacted" in out and "deleted what was saved of it (" in out and not left,
+          f"nothing of it stays: {left} {out[-700:]}")
+
+
+@test
+def an_interrupted_done_check_keeps_the_answer():
+    # Ctrl-C (or an Ollama error) while the model named the checks behind its changes dropped the answer the user
+    # had just read, and said tools had run that "continue" would finish.
+    data = fresh_dir("donecheck")
+    steps = [STARTUP, ("editslow\r", 4), ("\x03", 1.5), ("after\r", 2), BYE]
+    _, out = session(data, steps, "--config", str(mcp_config(data)), "--yes")
+    request = [r for r in OLLAMA.requests() if r["msgs"][-1][1] == "after"][-1]
+    check("[checking the changes before finishing]" in out and "[interrupted]" in out and 'say "continue"' not in out
+          and any(m[0] == "assistant" and m[1].startswith("DONE ") for m in request["msgs"])
+          and not any("before you finish" in m[1] for m in request["msgs"]), f"the answer stays: {request['msgs']}")
+
+
+@test
+def a_failure_before_any_tool_ran_drops_the_turn():
+    # The "say why first" stand-in for a change counted as a tool that ran: after a failure the turn was kept
+    # and the user told to say "continue" for tools that had never run.
+    data = fresh_dir("editboom")
+    _, out = session(data, [STARTUP, ("editboom\r", 3), BYE], "--config", str(mcp_config(data)), "--yes")
+    check("[error: runner crashed before the change]" in out and "Press ↑ to send it again" in out
+          and 'say "continue"' not in out and not (data / "root" / "made.txt").exists(), out[-500:])
+
+
+@test
+def retry_after_claude_keeps_the_tools_off():
+    # /retry of the local model's rewrite of a long Claude Code answer ran with the tools on: with --yes, a command
+    # it asked for ran. A short answer is Claude's own, so the local model shouldn't try the task instead.
+    data = fresh_dir("claude-retry")
+    steps = [STARTUP, ("/claude tooly task\r", 3), ("/retry\r", 3), ("/claude short task\r", 2), ("/retry\r", 1.5), BYE]
+    _, out = session(data, steps, "--config", str(mcp_config(data)), "--yes")
+    check(out.count("REWRITE OK") == 2 and "│ should-not-run" not in out and "That answer is Claude Code's own" in out,
+          f"the tools stay off: {out[-900:]}")
+
+
+@test
 def read_image_region_scratch():
     import base64
     import struct
@@ -1059,13 +1129,19 @@ def read_image_region_scratch():
     scratch = root / "scratch"
     c = code_server(root, "--scratch", str(scratch))
     check(c.SCRATCH == scratch.resolve() and (scratch / c.SCRATCH_MARK).exists(), "the scratch folder is made")
-    old, new = scratch / "old.png", scratch / "new.png"
-    old.write_text("x")
-    new.write_text("x")
-    os.utime(old, (time.time() - 8 * 86400,) * 2)
+    unpacked = scratch / "unpacked.png"
+    unpacked.write_text("x")
+    os.utime(unpacked, (time.time() - 365 * 86400,) * 2)  # as tar, unzip and cp -p leave it
     c = code_server(root, "--scratch", str(scratch))
-    check(not old.exists() and new.exists() and "scratch/, never in a project" in c.mcp.instructions,
-          "files older than a week are deleted; the model is told where to put its files")
+    check(unpacked.exists() and "scratch/, never in a project" in c.mcp.instructions,
+          "a file that just came, with an old date, stays; the model is told where to put its files")
+    real_time = time.time
+    time.time = lambda: real_time() + 8 * 86400  # a week later
+    try:
+        c = code_server(root, "--scratch", str(scratch))
+    finally:
+        time.time = real_time
+    check(not unpacked.exists() and (scratch / c.SCRATCH_MARK).exists(), "files older than a week are deleted")
     project = root / "proj"
     project.mkdir()
     (project / "main.c").write_text("x")
@@ -1276,6 +1352,46 @@ def undo_command():
 
 
 @test
+def undo_takes_back_this_sessions_change():
+    # Every ollama-web shares one undo log: /undo in one chat took back another's last change, and told its model
+    # "I undid your last change". Now each change says which ollama-web made it.
+    import builtins, contextlib, hashlib, io, types
+    import ollama_web as o
+    undo = fresh_dir("undo-sessions")
+    os.environ["OLLAMA_WEB_SESSION"] = "S1"
+    try:
+        c = code_server(fresh_dir("undo-root"), "--undo-dir", str(undo))
+        c._save_undo(c.Change(undo / "x.txt", "old", "new"))
+    finally:
+        os.environ.pop("OLLAMA_WEB_SESSION")
+    check(json.loads((undo / "log.jsonl").read_text())["session"] == "S1", "the code server tags its undo copies")
+    a, b = undo / "a.txt", undo / "b.txt"
+    a.write_text("A2")
+    b.write_text("B2")
+    (undo / "a.bak").write_text("A1")
+    (undo / "b.bak").write_text("B1")
+    sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
+    entries = [{"time": 1, "path": str(b), "backup": "b.bak", "session": o.SESSION, "after_sha256": sha("B2")},
+               {"time": 2, "path": str(a), "backup": "a.bak", "session": "another", "after_sha256": sha("A2")}]
+    (undo / "log.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries))
+    chat = types.SimpleNamespace(pending_notes=[])
+    real = o.UNDO_DIR, builtins.input
+    o.UNDO_DIR, builtins.input = undo, lambda prompt="": "y"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as first:
+            o.Chat.undo(chat)
+        with contextlib.redirect_stdout(io.StringIO()) as second:
+            o.Chat.undo(chat)
+    finally:
+        o.UNDO_DIR, builtins.input = real
+    check(b.read_text() == "B1" and a.read_text() == "A1" and "another ollama-web" not in first.getvalue()
+          and "Last change in another ollama-web (none in this one)" in second.getvalue(),
+          f"this ollama-web's change first, then another's, said so: {first.getvalue()} {second.getvalue()}")
+    check(chat.pending_notes[0].startswith("[Note: I undid your last change")
+          and chat.pending_notes[1].startswith("[Note: I undid a change made outside this chat"), chat.pending_notes)
+
+
+@test
 def context_guard_and_compaction():
     data = fresh_dir("context")
     _, out = session(data, [STARTUP, ("bigtool\r", 3), BYE], "--config", str(mcp_config(data)), "--yes", "--context", "2048")
@@ -1440,6 +1556,78 @@ def update_plan_tool():
           f"a step can't send escape sequences to the terminal: {shown.getvalue()!r}")
 
 
+def run_answer(steps, hub, local_tools=None):
+    """ollama_web.answer() with the model's turns scripted: steps is a list of turns, each the tool calls
+    [(name, arguments), ...] it makes; then it answers "DONE". Returns (stats, the chat's messages)."""
+    import contextlib, io
+    import ollama_web as o
+    turns = list(steps)
+
+    def fake_stream(cfg, messages):
+        calls = turns.pop(0) if turns else []
+        message = {"role": "assistant", "content": "" if calls else "DONE"}
+        if calls:
+            message["tool_calls"] = [{"function": {"name": name, "arguments": args}} for name, args in calls]
+        yield {"message": message, "done": True, "prompt_eval_count": 10, "eval_count": 1}
+
+    messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}]
+    real, o.chat_stream = o.chat_stream, fake_stream
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            stats = o.answer(hub, o.ModelConfig("fake", [], False, True, "30m", 131072), messages, False,
+                             local_tools=local_tools)
+    finally:
+        o.chat_stream = real
+    return stats, messages
+
+
+@test
+def instruction_files_stay_whole_in_big_results():
+    # A big result was cut at 20,000 characters before its folder instructions were checked: the cut block had no
+    # end, and its start then passed for one the chat had, so the model never got the rest of the file.
+    import types
+    import ollama_web as o
+    block = ("\n\n[Instructions in ~/code/p/OLLAMA.md, for work in ~/code/p:]\n" + "a rule\n" * 1000
+             + "LAST RULE\n[end of ~/code/p/OLLAMA.md]")
+    big = "x" * 19000 + block
+    capped = o.cap_result(big)
+    check(capped.endswith("LAST RULE\n[end of ~/code/p/OLLAMA.md]") and "[truncated: 19,000 chars total" in capped
+          and len(capped) < o.MAX_TOOL_RESULT_CHARS + 100, f"cut around the block: {len(capped)} {capped[-300:]!r}")
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls: [])
+    _, messages = run_answer([[("t", {}), ("t", {})]], hub, {"t": lambda args: big})
+    first, second = [m["content"] for m in messages if m["role"] == "tool"]
+    check(first.endswith("LAST RULE\n[end of ~/code/p/OLLAMA.md]") and "[Instructions in" not in second
+          and second == "x" * 19000, "the block once, whole; the second result needn't be cut without it")
+    _, messages = run_answer([[("t", {})]], hub, {"t": lambda args: "y" * 50000})
+    check(messages[-2]["content"] == "y" * o.MAX_TOOL_RESULT_CHARS + "\n...[truncated: 50,000 chars total; ask for less]",
+          f"a huge result is still cut: {messages[-2]['content'][-80:]!r}")
+
+
+@test
+def a_page_a_command_fetched_counts_as_web_content():
+    # --yes pauses once web content is in the chat (a page could be steering the model); a page fetched with
+    # run_command (curl) didn't count.
+    import types
+    for command, fetched in (("curl -s https://example.com/page", True), ("ls -la", False)):
+        hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world={"run_command"},
+                                    web_seen=False, call_tools=lambda calls: [("output", [])] * len(calls))
+        run_answer([[("run_command", {"command": command})]], hub)
+        check(hub.web_seen is fetched, f"{command}: web_seen {hub.web_seen}")
+
+
+@test
+def tools_run_in_the_order_asked():
+    # ollama-web's own tools ran before the MCP ones of the same turn, so e.g. ask_helper read a file before the
+    # edit_file the model had asked for first.
+    import types
+    order = []
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(),
+                                call_tools=lambda calls: [order.append(name) or (name, []) for name, _ in calls])
+    run_answer([[("edit_file", {}), ("t", {}), ("read_file", {}), ("list_dir", {})]], hub,
+               {"t": lambda args: order.append("t") or "ok"})
+    check(order == ["edit_file", "t", "read_file", "list_dir"], f"in order: {order}")
+
+
 @test
 def a_failing_built_in_tool_doesnt_end_the_answer():
     # An exception in one of ollama-web's own tools (e.g. a picture cut off mid-download) ended the whole answer;
@@ -1458,7 +1646,7 @@ def a_failing_built_in_tool_doesnt_end_the_answer():
     def broken(args):
         raise http.client.IncompleteRead(b"half", 100)
 
-    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), call_tools=lambda calls: [])
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls: [])
     cfg = o.ModelConfig("fake", [], False, True, "30m", 131072)
     run = lambda tool: o.answer(hub, cfg, [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}],
                                 False, local_tools={"t": tool})
@@ -1582,7 +1770,7 @@ def a_step_that_reads_the_whole_chat_again_says_so():
             done["prompt_eval_cached_count"] = cached
         yield done
 
-    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), call_tools=lambda calls: [])
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls: [])
     cfg = o.ModelConfig("fake", [], False, True, "30m", 131072)
     thinking = o.dataclasses.replace(cfg, think=True)
     messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}]

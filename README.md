@@ -23,7 +23,10 @@ Chat with a local Ollama model that can use tools from MCP servers. Ships with:
   can also read, never change, the read-only folders, and see only images and folders in the images-only
   ones: `~/Desktop`, for screenshots ("look at my latest screenshot" works through `list_dir` with
   `newest_first`), without its documents, and `~/.ollama_web/pictures`, so the model can look at its own
-  pictures again. An SVG counts as a picture there; `read_file` still reads an SVG's text. They can't reach anything else (symlinks included), never write inside `.git`, and never show or write secret files (`.env`, `*.pem`, `.npmrc`, ...,
+  pictures again. An SVG counts as a picture there; `read_file` still reads an SVG's text. Paths may be typed in any letter
+  case, as macOS disks allow; git, grep and the rest get the names as the disk spells them. They can't reach
+  anything else (symlinks included), never write inside `.git`, and never show or write secret files (`.env`,
+  `*.pem`, `.npmrc`, ...,
   in any letter case). `run_command` runs a shell command in a folder under ROOT with your terminal's
   environment (`"inheritEnv": true`) and a timeout (default 120s, max 600s); its output shows as it runs,
   and Ctrl-C or quitting stops it. `read_file` shows each line as its number, `→`, then the line. If the
@@ -36,7 +39,8 @@ Chat with a local Ollama model that can use tools from MCP servers. Ships with:
 
 `--yes` skips those questions (they're still printed), except for commands that look destructive or could
 send files out (`sudo`, `rm`, `git push`/`reset --hard`/`checkout .`, `curl ... | sh`, `curl -d @file`, `scp`,
-...), which always ask. Once web content is in the chat, `--yes` pauses and everything asks again until
+...), which always ask. Once web content is in the chat (a web tool's result, a picture from the web, or a
+command with a web address, `curl` or `wget` in it), `--yes` pauses and everything asks again until
 `/clear`, because a page could be steering the model. The checks are heuristics, not a sandbox: keep
 private documents out of the readable folders.
 
@@ -91,7 +95,8 @@ isn't installed, startup says so and lists the installed ones.
   `--think`) thinks at every step, `/think off` never (fastest).
 - If Ollama fails mid-answer (e.g. it restarted), the chat shows the error and goes on: ↑ brings the
   message back to send again. If tools had already run, their results are kept, so say "continue".
-- `/undo` takes back the model's last file change, after showing the diff; the model is told.
+- `/undo` takes back the last file change the model made in this ollama-web (if it made none, the last one
+  another ollama-web made, which it says), after showing the diff; the model is told.
 - `/claude TASK` hands TASK to Claude Code in `~/code`: through `ai-sandbox claude` on a Pinterest laptop,
   else your own `claude`. It runs unattended like your usual Claude sessions
   (`--dangerously-skip-permissions`), showing each step it takes. A long answer is rewritten by the local
@@ -104,7 +109,8 @@ isn't installed, startup says so and lists the installed ones.
   `/resume WORD` searches them, and `/resume N` or `/resume ID` continues one; `/clear` starts a new chat and
   keeps the old one. A compacted chat keeps its ID; the full chat before it gets a new one. A resumed chat is pre-read
   while you type (one with images up to the message with the first image). `/export [FILE]` saves the chat as Markdown, and `/private`
-  stops saving it (what was saved is deleted).
+  stops saving it (what was saved is deleted: the chat, the full versions kept when it was compacted, and its
+  pictures).
 - Notes: `/remember TEXT` adds a line to `notes.md` in this folder, which every new chat reads, like Claude
   Code's `~/.claude/CLAUDE.md` (who you are, how you like answers); `/notes` shows it, and you can edit the file.
 - Project instructions, like a project's CLAUDE.md: a folder's `OLLAMA.md`, else its `AGENTS.md`, else its
