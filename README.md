@@ -149,7 +149,7 @@ Cutting old tool results re-reads the chat from the first cut result on, ~5 minu
   context with the read-only tools that stay on this computer, and returns only its short answer (with file:line,
   cut to 4,000 characters), so the main chat keeps the conclusion without the 20-60k tokens of files the helper
   read. The helper's steps show dim and indented (`  helper › [read_file] ...`), and it makes at most 40 tool
-  calls; if its own context fills first, it answers from what it has read. It can't change files or run commands, and—being a separate loop—it can't start its own helper or touch
+  calls; after those, or if its own context fills first, it is asked to answer from what it has read. It can't change files or run commands, and—being a separate loop—it can't start its own helper or touch
   the plan. It can't see the main chat, so the task must carry everything the helper needs to know.
 
   Pictures: when you ask for one, or when how things connect is hard to follow in words, the model can draw a

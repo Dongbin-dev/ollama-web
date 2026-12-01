@@ -940,11 +940,11 @@ PLAN_MARKS = {"done": "✓", "doing": "▶", "todo": "·"}
 # answer, so the main chat gets a conclusion with file:line instead of the 20-60k tokens of files the helper read.
 HELPER_RULES = ("You are a helper. Answer the task below from the files, with file:line for each claim, in at most "
                 "300 words. Say what you didn't find or couldn't check. You can't change files or run commands.")
-HELPER_MAX_TOOLS = 40  # a helper that keeps calling tools stops here; its tool list then stays put (the cache stays)
+HELPER_MAX_TOOLS = 40  # a helper's tool calls stop here, and it is asked to answer from what it read (HELPER_WRAP_UP)
 HELPER_ANSWER_CHARS = 4000  # the helper's answer is cut to this, so a long one doesn't fill the main chat
 # Big file reads (up to 20k characters, ~5k tokens each) can fill the helper's context before its 40 calls.
-HELPER_WRAP_UP = ("[ollama-web: your context is full, so the tools are off. Answer the task now from what you have "
-                  "read, and say what you couldn't check.]")
+HELPER_WRAP_UP = ("[ollama-web: {why}, so the tools are off. Answer the task now from what you have read, and say "
+                  "what you couldn't check.]")
 HELPER_TOOL = {
     "type": "function",
     "function": {
@@ -1128,8 +1128,9 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     tools_off: a tool call gets "tools are off" back instead of running (e.g. rewriting Claude's answer, where
     the model should only use the text it has); after two tries the answer ends.
     prefix: printed before every tool-call line (e.g. the helper's steps, dim and indented).
-    max_tools: at most this many tool calls; once it is reached, the rest run the tools_off path, so the tool
-    list stays unchanged (the cache stays) and the answer ends after two more tries.
+    max_tools: at most this many tool calls. A call past it gets "tools are off" back (the tool list stays
+    unchanged, so the cache stays) and the answer ends at once with "stopped_for_tools", so the caller can ask
+    for the answer: a model that wants more tools rarely writes one by itself (a helper asked twice more).
 
     The first change to a file waits until the model has said why (BEFORE_CHANGE), and every CHECKPOINT_EVERY
     tool calls it is asked what it now knows. When the model stops calling tools after it changed files, it is
@@ -1206,19 +1207,20 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             stats["answer"] = content
             stats["tool_calls"] = used
             return stats
-        # A tool call that has reached the limit runs the tools_off path, so the tool list stays put (the cache
-        # stays) and the answer ends after two more tries instead of running on.
-        if max_tools is not None and used + len(tool_calls) > max_tools:
-            tools_off = True
-        if tools_off:
+        # A tool call past the limit gets the tools_off answer, so the tool list stays put (the cache stays), and
+        # the answer ends here: the caller asks for the answer in so many words (HELPER_WRAP_UP).
+        limit = max_tools is not None and used + len(tool_calls) > max_tools
+        if tools_off or limit:
             for call in tool_calls:
                 messages.append({"role": "tool", "tool_name": call["function"]["name"],
                                  "content": TOOLS_OFF})
             refused += 1
-            if refused >= 2:
-                print(f"{DIM}[the model kept asking for tools; stopped]{RESET}")
+            if limit or refused >= 2:
+                if not limit:
+                    print(f"{DIM}[the model kept asking for tools; stopped]{RESET}")
                 stats["answer"] = content
                 stats["tool_calls"] = used
+                stats["stopped_for_tools"] = limit
                 return stats
             continue
 
@@ -1706,8 +1708,9 @@ class Chat:
         gets a system message built the same way as the main chat's (_system + HELPER_RULES), so Ollama can
         reuse that part of its cache; then just the task as the user message. It gets the read-only tools that
         stay on this computer, and no local tools, so it can't start a helper or change the plan. At most
-        HELPER_MAX_TOOLS tool calls: once that is reached, answer() runs its tools_off path for the rest. If its
-        context fills first, it is asked to answer from what it read (HELPER_WRAP_UP), with the tools off.
+        HELPER_MAX_TOOLS tool calls. Once it has made them, or its context fills first, it is asked to answer from
+        what it read (HELPER_WRAP_UP), with the tools off: otherwise the main chat would get an empty answer and
+        read it all again itself.
         """
         read_only = [t for t in self.hub.tools
                     if self.hub.read_only[t["function"]["name"]] and t["function"]["name"] not in self.hub.outside_reads]
@@ -1721,11 +1724,14 @@ class Chat:
                       think_first=self.auto_think, think_at_checks=self.auto_think,
                       prefix="  helper ›", max_tools=HELPER_MAX_TOOLS)
         n = stats.get("tool_calls", 0)
-        if stats.get("stopped_for_context"):  # an empty answer would lose everything it read
-            messages.append({"role": "user", "content": HELPER_WRAP_UP})
+        why = ("your context is full" if stats.get("stopped_for_context") else
+               "you have used all your tool calls" if stats.get("stopped_for_tools") else None)
+        if why:  # an empty answer would lose everything it read
+            print(f"{DIM}  helper ›[asked to answer from what it read]{RESET}")
+            messages.append({"role": "user", "content": HELPER_WRAP_UP.format(why=why)})
             stats = answer(self.hub, cfg, messages, self.opts.verbose, self.markdown, context_limit, tools_off=True,
                           prefix="  helper ›")
-        text = cut_middle(stats.get("answer", ""), HELPER_ANSWER_CHARS)
+        text = cut_middle(stats.get("answer", "").strip() or "(it stopped without an answer)", HELPER_ANSWER_CHARS)
         print(f"{DIM}[helper read {n} tool{'s' if n != 1 else ''}, {stats.get('estimated_tokens', 0)} tokens]{RESET}")
         return f"Helper's answer (after {n} tool calls):\n{text}"
 

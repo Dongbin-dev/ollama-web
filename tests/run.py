@@ -1700,21 +1700,30 @@ def ask_helper_runs_in_its_own_context():
 @test
 def ask_helper_stops_a_tool_hungry_helper():
     # A helper that keeps calling tools is stopped at HELPER_MAX_TOOLS calls: its tool list stays put (so the
-    # cache stays) and the answer ends after two "tools are off" tries.
+    # cache stays), and it is asked in so many words to answer from what it read. The real model asked for
+    # tools twice more after "tools are off" and handed the main chat an empty answer, so the main chat read
+    # it all again itself (run 2026-11-30: 39 calls, ~10 minutes lost).
     import ollama_web
     data = fresh_dir("helpermany")
     config = mcp_config(data)
     n_before = len(OLLAMA.requests())
     _, out = session(data, [STARTUP, ("helpmany\r", 6), BYE], "--config", str(config))
-    check("HELPER STOPPED" in out, f"the helper stopped after the limit: {out[-400:]}")
+    check("MAIN GOT Helper's answer (after 40 tool calls):" in out and "HELPER STOPPED" in out.split("MAIN GOT")[-1],
+          f"the main chat got the helper's answer after the limit: {out[-400:]}")
+    check("[asked to answer from what it read]" in out, f"the helper was asked to answer: {out[-400:]}")
     requests = OLLAMA.requests()[n_before:]
     helper = [r for r in requests if any(m[1] == "COUNT MANY" for m in r["msgs"])]
     check(helper, f"the helper ran: {len(requests)}")
-    # Each request logs the whole conversation, so the last one carries every tool call the helper made.
+    # Each request logs the whole conversation, so the last one carries every tool call the helper made: the 40
+    # it ran and the refused one, then the request to answer. No step was spent on more refusals.
     last = helper[-1]["msgs"]
     n_tool_msgs = sum(1 for m in last if m[0] == "tool")
-    check(n_tool_msgs <= ollama_web.HELPER_MAX_TOOLS + 3,
-          f"the helper made no more than ~{ollama_web.HELPER_MAX_TOOLS} tool calls: {n_tool_msgs}")
+    check(n_tool_msgs == ollama_web.HELPER_MAX_TOOLS + 1,
+          f"the helper made {ollama_web.HELPER_MAX_TOOLS} tool calls and one refused: {n_tool_msgs}")
+    check(last[-1][0] == "user" and "used all your tool calls" in last[-1][1],
+          f"its last request asks for the answer: {last[-1]}")
+    check(len(helper) == ollama_web.HELPER_MAX_TOOLS + 2, f"one request per call, then the answer: {len(helper)}")
+    check(all(r["tools"] == helper[0]["tools"] for r in helper), "the helper's tool list stayed put (the cache stays)")
 
 
 @test

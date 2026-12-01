@@ -14,6 +14,8 @@ Replies depend on the last user message:
   editboom           write_file made.txt, then fails at the "say why" step
   helpme             asks ask_helper (task "COUNT FILES"); the helper's chat ("COUNT FILES") lists the dir, then
                      "HELPER FOUND ...", and the main model answers "MAIN GOT " + the helper's tool result
+  helpmany           the same with task "COUNT MANY": a helper that keeps listing even when the tools are off,
+                     and answers "HELPER STOPPED" only when asked to in so many words (HELPER_WRAP_UP)
   replay:PATH        streams the text of the file PATH
   drawme, drawbad    draw_diagram with an SVG (drawbad: broken XML)    drawdot   draw_diagram with a Graphviz graph
   webpic URL         show_web_picture URL                 readback   read_image of the last picture shown
@@ -113,6 +115,8 @@ class H(BaseHTTPRequestHandler):
         if msgs[-1]["role"] == "user" and last in ("COUNT FILES", "COUNT MANY"):  # the helper's first request: list
             call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
             line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
+        if msgs[-1]["role"] == "user" and "so the tools are off" in last and any(m["content"] == "COUNT MANY" for m in msgs):
+            line({"message": {"role": "assistant", "content": "HELPER STOPPED"}}); return done()
         if msgs[-1]["role"] == "tool":
             if first_user in ("editme", "editslow"):  # a change: ollama-web first asks why, then lets it run
                 if "not run yet" in last:
@@ -120,16 +124,14 @@ class H(BaseHTTPRequestHandler):
                     line({"message": {"role": "assistant", "content": "BECAUSE made.txt is missing.", "tool_calls": [call]}})
                     return done(10)
                 line({"message": {"role": "assistant", "content": "DONE " + last[:40]}}); return done()
-            if first_user == "helpme" and last.startswith("Helper's answer"):  # the main model got the helper's answer
+            if first_user in ("helpme", "helpmany") and last.startswith("Helper's answer"):  # the main model got the helper's answer
                 line({"message": {"role": "assistant", "content": "MAIN GOT " + last[:60]}}); return done()
             if first_user == "COUNT FILES":  # the helper's own chat: read the folder, then answer from it
                 if msgs[-1].get("tool_name") == "list_dir":
                     line({"message": {"role": "assistant", "content": "HELPER FOUND " + last[:40]}}); return done()
                 call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
                 line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
-            if first_user == "COUNT MANY":  # a helper that keeps listing, until ollama-web switches its tools off
-                if "Tools are off" in last:
-                    line({"message": {"role": "assistant", "content": "HELPER STOPPED"}}); return done()
+            if first_user == "COUNT MANY":  # a helper that keeps listing, like the real model did, tools off or not
                 call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
                 line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
             if first_user == "manytools":  # list_dir again and again, until ollama-web asks for a checkpoint
