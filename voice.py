@@ -520,5 +520,15 @@ class Speaker:
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "transcribe":
         transcribe_main(*sys.argv[2:])
+    elif len(sys.argv) in (2, 3) and sys.argv[1] == "setup":  # install.sh: ready before the first F5
+        data = Path("~/.ollama_web").expanduser()
+        data.mkdir(mode=0o700, exist_ok=True)  # owner-only, as ollama-web makes it
+        try:
+            voice = Voice(Path(sys.argv[2]) if len(sys.argv) == 3 else data / "voice")
+            voice.model()
+            voice.ensure_app()
+        except VoiceError as e:
+            sys.exit(f"Voice: {e}")
+        print("Voice: ready (hold F5 in the chat while you speak)")
     else:
         sys.exit(__doc__)

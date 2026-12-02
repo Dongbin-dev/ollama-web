@@ -1,5 +1,6 @@
 #!/bin/sh
-# Sets up ollama-web on a Mac: the Ollama app, Python 3.10+, the model, and the `ollama-web` alias.
+# Sets up ollama-web on a Mac: Homebrew, the Ollama app, Python 3.10+, the model, the `ollama-web` alias, voice
+# input (the speech model and the microphone app), and Emacs (M-x ollama-web). See MANUAL.md.
 # Safe to run again: each step is skipped when it's already done.
 #
 #   ./install.sh               # default model: qwen3.8:27b-mlx on Apple silicon, qwen3.8:27b elsewhere
@@ -27,7 +28,22 @@ case "$model" in
   fi ;;
 esac
 
-command -v brew >/dev/null || { echo "Install Homebrew first: https://brew.sh"; exit 1; }
+brew_env() {  # Homebrew's own installer doesn't put brew on this shell's PATH
+  for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [ -x "$b" ]; then eval "$("$b" shellenv)"; return 0; fi
+  done
+  return 1
+}
+command -v brew >/dev/null || brew_env || true
+if command -v brew >/dev/null; then echo "Homebrew: already installed"
+else
+  echo "Homebrew: installing it (it asks for your password, and installs Apple's command line tools)"
+  if [ -n "$dry" ]; then echo "(--dry-run stops here: the rest needs Homebrew)"; exit 0; fi
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  brew_env || { echo "Homebrew didn't install; see https://brew.sh"; exit 1; }
+  line="eval \"\$($(command -v brew) shellenv)\""
+  grep -qsF "$line" "$HOME/.zprofile" || printf '\n%s\n' "$line" >> "$HOME/.zprofile"  # for new terminals
+fi
 
 if [ -d /Applications/Ollama.app ]; then echo "Ollama app: already installed"
 else run brew install --cask ollama-app; fi
@@ -76,5 +92,41 @@ else run brew install graphviz; fi
 if command -v gh >/dev/null; then echo "GitHub CLI: already installed"
 else run brew install gh; fi
 gh auth status >/dev/null 2>&1 || echo "To let it read GitHub pull requests, sign in once: gh auth login"
+# Voice input (F5): the speech model (874 MB) and the small app that records the microphone, ready before the
+# first F5. The app is built with Apple's command line tools, which Homebrew installs.
+if command -v swiftc >/dev/null; then
+  run "$dir/.venv/bin/python" "$dir/voice.py" setup
+else
+  echo "Voice needs Apple's command line tools: a window opens to install them; run ./install.sh again after"
+  run xcode-select --install || true
+fi
+
+# Emacs: M-x ollama-web opens the chat in vterm, with a 128k context, never asking before changes.
+init="$HOME/.emacs.d/init.el"
+[ -f "$init" ] || [ ! -f "$HOME/.emacs" ] || init="$HOME/.emacs"
+if grep -qs "ollama-web/emacs" "$init"; then echo "Emacs: already set up in $init"
+elif [ -f "$init" ] || [ -d "$HOME/.emacs.d" ]; then
+  echo "+ add M-x ollama-web to $init"
+  [ -n "$dry" ] || sed "s|@DIR@|$dir|g" >> "$init" <<'ELISP'
+
+;; Local AI chat (@DIR@) in vterm: M-x ollama-web, ollama-web-send-region,
+;; ollama-web-send-file. Added by its install.sh.
+(let ((dir (expand-file-name "@DIR@/emacs")))
+  (when (file-directory-p dir)
+    (add-to-list 'load-path dir)
+    (dolist (cmd '(ollama-web ollama-web-send-region ollama-web-send-file))
+      (autoload cmd "ollama-web" nil t))
+    (autoload 'ollama-web-show-picture "ollama-web")
+    (setq ollama-web-command
+          (concat (expand-file-name "ollama-web" (file-name-directory dir))
+                  " --context 131072 --dangerously-skip-permissions"))
+    (with-eval-after-load 'vterm
+      (add-to-list 'vterm-eval-cmds '("ollama-web-show-picture" ollama-web-show-picture)))))
+ELISP
+else echo "Emacs: no ~/.emacs.d yet; to use M-x ollama-web, see MANUAL.md"; fi
+if [ -d "$HOME/.emacs.d" ] && ! ls -d "$HOME"/.emacs.d/elpa/vterm-* >/dev/null 2>&1; then
+  echo "Emacs needs the vterm package for M-x ollama-web: in Emacs, M-x package-install RET vterm"
+fi
+
 [ "$model" = qwen3.8:27b-mlx ] || echo "Note: $model isn't the default; start it with: ollama-web --model $model"
-echo "Done. Open a new terminal and run: ollama-web"
+echo "Done. In Emacs (restart it first): M-x ollama-web. In a new terminal: ollama-web"

@@ -1,6 +1,7 @@
 # ollama-web
 
-Chat with a local Ollama model that can use tools from MCP servers. Ships with:
+Chat with a local Ollama model that can use tools from MCP servers. To install and use it, see
+[MANUAL.md](MANUAL.md); this file has the details. Ships with:
 
 - `web` (`servers/web.py`): `web_search`, and `web_fetch` for pages and PDFs. Search uses DuckDuckGo, and
   Bing when DuckDuckGo blocks automated searches (its bot check, which can last hours) or finds nothing; or
@@ -193,8 +194,10 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
 
 ## Setup, Emacs, tests
 
-- `./install.sh` sets up a new Mac: the Ollama app, Python 3.10+, the model, a browser for web pages
-  (Chrome, or Playwright's Chromium), the GitHub CLI, Graphviz for diagrams and the `ollama-web` alias
+- `./pack.sh` packs the project for another Mac (`~/Desktop/ollama-web.tgz`), and `./install.sh` sets up a
+  new Mac: Homebrew, the Ollama app, Python 3.10+, the model, a browser for web pages (Chrome, or
+  Playwright's Chromium), the GitHub CLI, Graphviz for diagrams, voice (`voice.py setup`: the speech model and
+  the microphone app), the `ollama-web` alias, and `M-x ollama-web` in Emacs's `init.el`
   (`./install.sh --dry-run` shows what it would do; `./install.sh qwen3.5:9b` for a 16 GB laptop). The
   first run of `ollama-web` creates `.venv` and installs `requirements.txt`, and later runs install it again
   when it changes.
