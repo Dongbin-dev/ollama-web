@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG = open(sys.argv[2], "a")
 CAPS = {"fake:latest": ["completion", "tools", "thinking", "vision"], "other:7b": ["completion"]}
+THINKING = {"fake:latest": {"values": [False, "low", "medium", "xhigh"], "default": "medium"}}  # as qwen3.8 shows
 MD = ("Here is **the plan** with `code`:\n\n## Steps\n- first *step*\n- second\n\n| Name | Count |\n|---|---|\n"
       "| alpha | 1 |\n| beta | 22 |\n\n```python\nx = **literal**\n```\nDone, see [docs](https://example.com/docs).")
 
@@ -60,7 +61,8 @@ class H(BaseHTTPRequestHandler):
         name = name if ":" in name else name + ":latest"
         if self.path == "/api/show":
             if name in CAPS:
-                return self.send_json(200, {"capabilities": CAPS[name]})
+                return self.send_json(200, {"capabilities": CAPS[name],
+                                            **({"thinking": THINKING[name]} if name in THINKING else {})})
             return self.send_json(404, {"error": f"model '{name}' not found"})
         if self.path == "/api/generate":
             LOG.write(json.dumps({"path": "generate", "model": name, "num_ctx": req.get("options", {}).get("num_ctx")}) + "\n"); LOG.flush()

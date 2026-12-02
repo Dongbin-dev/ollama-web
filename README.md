@@ -100,15 +100,20 @@ isn't installed, startup says so and lists the installed ones.
   The app is needed because a program in a terminal counts as the terminal app, and Emacs.app can't be given
   the microphone. If it hears nothing, check System Settings > Sound > Input; if macOS said no, allow it in
   System Settings > Privacy & Security > Microphone.
-- `/retry` answers your last message again; `/retry think` does it with thinking on. Thinking is `auto` by
-  default: the model thinks for the first step of a message that looks hard (errors, code, "why", math,
-  design), and in long tool chains only at the steps that decide most, not at every one (~2,500 tokens, a few
-  minutes in a long chat, each time). Before its first file change for a message it must say what is wrong,
-  with file:line, and every 25 tool calls what it now knows; it thinks for both. In a replay of a real
-  debugging chat, that is what turned a wrong fix into the right one. When it stops calling tools after
-  changing files, it is asked once for the check behind each change (a test or run that would have failed
-  without it), so it can't end "fixed" untested. `/think on|low|medium|xhigh` (or
-  `--think`) thinks at every step, `/think off` never (fastest).
+- Thinking is `xhigh` by default: the model thinks the most at every step, the slowest and most careful
+  level (Artificial Analysis's index scores qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at low and 10.0
+  without thinking). **Shift+→ / Shift+←** at the prompt give more or less thinking for that chat (off,
+  auto, low, medium, xhigh); `/think LEVEL` sets it for this chat and later ones (kept in
+  `~/.ollama_web/settings.json`), and `--think LEVEL` for one session. A model without a level (e.g. no
+  xhigh) uses its default one. `auto` thinks for the first step of a message that looks hard (errors, code,
+  "why", math, design), and in long tool chains only at the steps that decide most (~2,500 tokens, a few
+  minutes in a long chat, each time). `/retry` answers your last message again; `/retry think` does it with
+  the most thinking.
+- Before its first file change for a message the model must say what is wrong, with file:line, and every 25
+  tool calls what it now knows (with `auto`, it thinks for both). In a replay of a real debugging chat, that
+  is what turned a wrong fix into the right one. When it stops calling tools after changing files, it is
+  asked once for the check behind each change (a test or run that would have failed without it), so it
+  can't end "fixed" untested.
 - If Ollama fails mid-answer (e.g. it restarted), the chat shows the error and goes on: ↑ brings the
   message back to send again. If tools had already run, their results are kept, so say "continue".
 - `/undo` takes back the last file change the model made in this ollama-web (if it made none, the last one

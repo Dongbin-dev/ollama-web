@@ -57,6 +57,7 @@ try:
     from mcp.shared._httpx_utils import create_mcp_http_client
     from mcp.types import ElicitResult
     from prompt_toolkit import PromptSession
+    from prompt_toolkit.application import run_in_terminal
     from prompt_toolkit.document import Document
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.key_binding import KeyBindings
@@ -491,6 +492,15 @@ def start_ollama():
         except OllamaUnreachable:
             if time.monotonic() > deadline:
                 raise
+
+
+def think_levels(model):
+    """The thinking levels the model takes (e.g. [False, "low", "medium", "xhigh"]); None if Ollama doesn't list them."""
+    try:
+        with ollama_post("/api/show", {"model": model}, timeout=10) as resp:
+            return (json.load(resp).get("thinking") or {}).get("values")
+    except (OllamaError, ValueError, AttributeError):
+        return None
 
 
 def check_model(model):
@@ -1455,8 +1465,32 @@ THINK_LEVELS = {"off": False, "false": False, "on": True, "true": True, "low": "
                 "auto": "auto"}  # auto: on (medium) at the steps that decide most, see answer() and looks_hard()
 
 
+# Shift+←/→ at the prompt step through these, from fastest to most careful (like Claude Code's effort keys).
+THINK_ORDER = ["off", "auto", "low", "medium", "xhigh"]
+# The default when /think hasn't chosen one: Artificial Analysis's index scores qwen3.8 27B 20.1 at xhigh, 17.5 at
+# medium, 15.7 at low and 10.0 without thinking (2026-12). It is the slowest: every step thinks the most.
+DEFAULT_THINK = "xhigh"
+
+
 def think_label(think):
     return {False: "off", True: "on (medium)"}.get(think, think)
+
+
+def load_settings():
+    """What /think chose last (DATA_DIR/settings.json), for the next sessions."""
+    try:
+        settings = json.loads((DATA_DIR / "settings.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def save_setting(name, value):
+    settings = {**load_settings(), name: value}
+    private_dir(DATA_DIR)
+    tmp = DATA_DIR / "settings.json.tmp"
+    tmp.write_text(json.dumps(settings) + "\n")
+    tmp.replace(DATA_DIR / "settings.json")
 
 
 COMPACT_PROMPT = """\
@@ -1467,8 +1501,9 @@ me in full. Mark each conclusion as checked (and by what) or unchecked. Write pl
 the conversation's language. Don't call tools."""
 
 COMMANDS = {  # name -> (arguments, what it does)
-    "/think": ("[off|on|low|medium|xhigh|auto]", "thinking: slower, more careful answers (auto: at the steps that decide most)"),
-    "/retry": ("[think]", "answer your last message again (think: with thinking on)"),
+    "/think": ("[off|auto|low|medium|xhigh]", "how much the model thinks: more is slower and more careful (default "
+               "xhigh); kept for later chats. Shift+←/→ change it for this chat"),
+    "/retry": ("[think]", "answer your last message again (think: with the most thinking)"),
     "/claude": ("[new|full] TASK", "have Claude Code do TASK in ~/code; you get the useful part of its answer"),
     "/voice": ("", "say your message (or hold F5 while speaking); it is sent when you finish"),
     "/speak": ("[on|voice|off]", "read answers aloud: every one, those to what you said (default), or none"),
@@ -1679,6 +1714,7 @@ class Chat:
         self.voice, self.speaker = voice.Voice(DATA_DIR / "voice"), voice.Speaker()  # /voice and Option+V, /speak
         self.heard = False  # the last /voice (or F5) heard words
         self._warming, self._notes = [], []
+        self._warm_lock, self._warm_at, self._warm_soon = threading.Lock(), 0, False  # see _warm_up_soon
         self._configure(opts.model, capabilities, THINK_LEVELS[opts.think])
 
     def _system(self):
@@ -1718,10 +1754,36 @@ class Chat:
         if (think or self.auto_think) and not self._can("thinking"):
             print(f"{DIM}[{name} can't think; thinking is off]{RESET}")
             think, self.auto_think = False, False
-        self.cfg = ModelConfig(name, tools, think, self._can("vision"), self.opts.keepalive, self.opts.context)
+        self.levels = think_levels(name) if self._can("thinking") else None
+        self.cfg = ModelConfig(name, tools, self._level(think, name), self._can("vision"), self.opts.keepalive,
+                               self.opts.context)
+
+    def _level(self, think, name):
+        """think, or True (model name's default level) for a level it doesn't have (e.g. xhigh)."""
+        if isinstance(think, str) and think not in (self.levels or []):
+            print(f"{DIM}[{name} has no {think} thinking level; using its default]{RESET}")
+            return True
+        return think
 
     def think_label(self):
         return "auto" if self.auto_think else think_label(self.cfg.think)
+
+    def set_think(self, level):
+        """level: a THINK_LEVELS name."""
+        self.auto_think = level == "auto"
+        self.cfg.think = False if self.auto_think else self._level(THINK_LEVELS[level], self.cfg.name)
+
+    def step_think(self, step):
+        """Shift+→ (step 1) or Shift+← (-1) at the prompt: think more or less, for this chat."""
+        if not self._can("thinking"):
+            print(f"{DIM}[{self.cfg.name} can't think]{RESET}")
+            return
+        now = "auto" if self.auto_think else {False: "off", True: "medium"}.get(self.cfg.think, self.cfg.think)
+        i = min(max(THINK_ORDER.index(now) + step, 0), len(THINK_ORDER) - 1)
+        self.set_think(THINK_ORDER[i])
+        end = {0: ": the fastest", len(THINK_ORDER) - 1: ": the most careful"}.get(i, "")
+        print(f"{DIM}[thinking {self.think_label()}{end}, for this chat (Shift+←/→; /think keeps one)]{RESET}")
+        self._warm_up_soon()
 
     def ask_helper(self, task):
         """Run a second model loop in its own fresh context with read-only tools, and return its short answer.
@@ -1761,6 +1823,32 @@ class Chat:
         """Pre-read the conversation while the user types (this also loads the model)."""
         conversation, cfg, notes = list(self.messages), dataclasses.replace(self.cfg), self._notes
         thread = threading.Thread(target=lambda: notes.append(warm_up(cfg, conversation)), daemon=True)
+        thread.start()
+        self._warming.append(thread)
+
+    def _warm_up_soon(self, delay=1.0):
+        """Warm up once Shift+←/→ have stopped for a moment: low and xhigh change the prompt start, so each level
+        pressed through would re-read the chat. Requests wait for it, as for warm_up."""
+        with self._warm_lock:
+            self._warm_at = time.monotonic() + delay
+            if self._warm_soon:
+                return  # the running one picks up the new time (and level)
+            self._warm_soon = True
+
+        def run():
+            while True:
+                with self._warm_lock:
+                    due = self._warm_at
+                if due > time.monotonic():
+                    time.sleep(due - time.monotonic())
+                    continue
+                self._notes.append(warm_up(dataclasses.replace(self.cfg), list(self.messages)))
+                with self._warm_lock:
+                    if self._warm_at == due:  # no key since it started
+                        self._warm_soon = False
+                        return
+
+        thread = threading.Thread(target=run, daemon=True)
         thread.start()
         self._warming.append(thread)
 
@@ -2049,7 +2137,7 @@ class Chat:
         print(f"{DIM}[answering again: {shorten(message['content'], 80)}]{RESET}")
         think, auto = self.cfg.think, self.auto_think
         if arg == "think":
-            self.cfg.think, self.auto_think = True, False
+            self.cfg.think, self.auto_think = ("xhigh" if "xhigh" in (self.levels or []) else True), False
         elif rewrite:
             self.cfg.think, self.auto_think = False, False  # rewriting doesn't need thinking
         try:
@@ -2271,6 +2359,8 @@ class Chat:
             print(f"{DIM}  Option+Enter (or Esc, Enter) starts a new line; a paste stays one message.{RESET}")
             print(f"{DIM}  Hold F5 (the microphone key) or Option+V while you speak, or tap it to start and again to "
                   f"finish, like /voice.{RESET}")
+            print(f"{DIM}  Shift+→ / Shift+← at the prompt: more or less thinking, for this chat (now "
+                  f"{self.think_label()}).{RESET}")
         elif cmd == "/clear":
             # A new system prompt, so notes added with /remember apply from now on.
             self.messages = [{"role": "system", "content": self._system()}]
@@ -2286,16 +2376,20 @@ class Chat:
             if not self.cfg.tools:
                 print(f"{DIM}{self.cfg.name} can't use tools, so they're off for it.{RESET}")
         elif cmd == "/think":
-            level = arg.lower() or ("off" if self.cfg.think or self.auto_think else "on")
+            level = arg.lower()
+            if not level:
+                print(f"{DIM}[thinking {self.think_label()}] /think off|auto|low|medium|xhigh changes it, also for "
+                      f"later chats; Shift+←/→ at the prompt, for this chat{RESET}")
+                return
             if level not in THINK_LEVELS:
-                print("usage: /think [off|on|low|medium|xhigh|auto]")
+                print("usage: /think [off|auto|low|medium|xhigh]")
                 return
             if THINK_LEVELS[level] and not self._can("thinking"):
                 print(f"{self.cfg.name} can't think; /model lists models that might.")
                 return
-            self.auto_think = level == "auto"
-            self.cfg.think = False if self.auto_think else THINK_LEVELS[level]
-            print(f"{DIM}[thinking {self.think_label()}]{RESET}")
+            self.set_think(level)
+            save_setting("think", level)
+            print(f"{DIM}[thinking {self.think_label()}, also in later chats]{RESET}")
             self.warm_up()  # low/xhigh change the prompt start, so cache the new one while the user types
         elif cmd == "/model":
             self.switch_model(arg)
@@ -2431,11 +2525,20 @@ class VoiceKey:
         self.document = document
 
 
-def prompt_keys():
+def prompt_keys(on_think=None):
     """Option+Enter (sent as Esc, Enter) adds a line to the message instead of sending it. F5 (the key with the
     microphone on a Mac keyboard) or Option+V (Esc, v) records the message (/voice): the prompt ends with a VoiceKey,
-    and starts again with the words heard."""
+    and starts again with the words heard. Shift+→ / Shift+← call on_think(1) / on_think(-1) (Chat.step_think)."""
     keys = KeyBindings()
+
+    if on_think:
+        @keys.add("s-right")
+        def _(event):
+            run_in_terminal(lambda: on_think(1))
+
+        @keys.add("s-left")
+        def _(event):
+            run_in_terminal(lambda: on_think(-1))
 
     @keys.add("escape", "enter")
     def _(event):
@@ -2481,7 +2584,8 @@ def chat(hub, opts, capabilities, resume=None):
         session.history = PrivateFileHistory(HISTORY_FILE)
         session.history.private = session.private
         # Line editing, ↑ for earlier messages, and bracketed paste: a pasted log stays one message.
-        read = PromptSession(history=session.history, key_bindings=prompt_keys(), prompt_continuation="... ").prompt
+        read = PromptSession(history=session.history, key_bindings=prompt_keys(session.step_think),
+                             prompt_continuation="... ").prompt
 
     ruled = True  # nothing to set apart before the first prompt
     draft = None  # the next prompt's text: what was typed before a recording that heard nothing
@@ -2562,10 +2666,11 @@ def main():
     ap.add_argument("--resume", nargs="?", const=True, metavar="ID",
                     help="Continue the saved chat with this ID (or the first 8 characters of it), or without one your "
                          "most recent chat. /resume in the chat lists them")
-    ap.add_argument("--think", choices=list(THINK_LEVELS), default="auto",
-                    help="Thinking: auto (default: for the first step of questions that look hard, before the "
-                         "first file change and at the checks in long tool chains), off (fastest), on/medium (every "
-                         "step), low, or xhigh (slowest, most careful)")
+    ap.add_argument("--think", choices=list(THINK_LEVELS),
+                    help="Thinking for this session: xhigh (the default, or what /think chose last: every step, the "
+                         "slowest and most careful), medium (on), low, off (fastest), or auto (for the first step of "
+                         "questions that look hard, before the first file change and at the checks in long tool "
+                         "chains)")
     ap.add_argument("--keepalive", default="30m", help="How long the model stays loaded after a request (default 30m, -1 = forever)")
     ap.add_argument("--config", default=str(HERE / "mcp.json"), help="MCP server config (default: mcp.json next to this script)")
     ap.add_argument("--yes", action="store_true",
@@ -2587,6 +2692,9 @@ def main():
     ap.add_argument("--verbose", action="store_true", help="Show timings for each model turn")
     ap.add_argument("prompt", nargs="*", help="One-shot prompt; omit for interactive chat. Piped input is added to it")
     opts = ap.parse_args()
+    if opts.think is None:  # what /think chose last, else the default
+        saved = load_settings().get("think")
+        opts.think = saved if saved in THINK_LEVELS else DEFAULT_THINK
     # Ollama treats a bare number as seconds but rejects numeric strings like "-1".
     if re.fullmatch(r"-?\d+", opts.keepalive):
         opts.keepalive = int(opts.keepalive)

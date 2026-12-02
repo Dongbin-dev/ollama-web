@@ -50,6 +50,8 @@ To get a new version after a change, quit with `/bye` and open it again. The fir
 - **Option+Enter** starts a new line. A paste stays one message, however long.
 - **↑** brings back your earlier messages, also from past sessions.
 - **Ctrl-C** clears the line, or stops an answer (in Emacs vterm: `C-c C-c`).
+- **Shift+→ / Shift+←** give the model more or less thinking for this chat: off, auto, low, medium, xhigh.
+  It starts at xhigh, the most careful and the slowest; `/think LEVEL` changes where later chats start.
 
 ## Ask by voice
 
@@ -81,8 +83,8 @@ Type `/help` in the chat for this list.
 |---|---|
 | `/voice` | say your message (or hold F5) |
 | `/speak on\|voice\|off` | read answers aloud: every one, only those to spoken questions, or none |
-| `/retry [think]` | answer your last message again (`think`: more carefully) |
-| `/think off\|on\|auto` | thinking: slower, more careful answers; `auto` (default) thinks when it matters |
+| `/retry [think]` | answer your last message again (`think`: with the most thinking) |
+| `/think off\|auto\|low\|medium\|xhigh` | how much the model thinks, for this chat and later ones; `xhigh` (default) is the slowest and most careful |
 | `/copy [code]` | copy the last answer, or its last code block |
 | `/undo` | take back the last file change the model made |
 | `/resume [N\|ID\|WORD]` | list saved chats, search them, or continue one |

@@ -156,8 +156,10 @@ def fake_bin():
     return env
 
 
-def ollama_web_cmd(data, *args):
-    return [PYTHON, "-I", str(HERE / "main_at.py"), OLLAMA.url, str(data), "--model", "fake", *args]
+def ollama_web_cmd(data, *args, think="auto"):
+    """think: the --think the tests were written for (auto); None for the real default (xhigh or /think's)."""
+    return [PYTHON, "-I", str(HERE / "main_at.py"), OLLAMA.url, str(data), "--model", "fake",
+            *(["--think", think] if think else []), *args]
 
 
 def one_shot(data, *args, stdin=None):
@@ -166,7 +168,7 @@ def one_shot(data, *args, stdin=None):
     return res.returncode, re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", res.stdout + res.stderr)
 
 
-def session(data, steps, *args, cwd=None, env=None):
+def session(data, steps, *args, cwd=None, env=None, think="auto"):
     """Run an interactive session in a pseudo-terminal (in folder cwd, with env added to its environment): steps
     are (text, seconds to wait after sending it). Returns (exit status or None, the output with escape codes
     removed)."""
@@ -174,7 +176,7 @@ def session(data, steps, *args, cwd=None, env=None):
     if pid == 0:
         if cwd:
             os.chdir(cwd)
-        os.execve(PYTHON, ollama_web_cmd(data, *args), {**fake_bin(), **(env or {})})
+        os.execve(PYTHON, ollama_web_cmd(data, *args, think=think), {**fake_bin(), **(env or {})})
     fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
     out = b""
     for text, wait in steps:
@@ -820,6 +822,53 @@ def commands_retry_copy_think_export_private_resume():
 
 
 @test
+def thinking_default_keys_and_saved_level():
+    import contextlib
+    import types
+    import ollama_web as o
+    shift_left, shift_right = "\x1b[1;2D", "\x1b[1;2C"
+
+    def think_of(message):
+        return [r["think"] for r in OLLAMA.requests() if r["msgs"] and r["msgs"][-1][1] == message]
+
+    def warm_ups():
+        return OLLAMA.log.read_text().count('"path": "generate"')
+
+    # Without the keys, to count the warm-ups the keys add.
+    data, start = fresh_dir("thinking-base"), warm_ups()
+    session(data, [STARTUP, ("plain one\r", 1), ("", 2.8), ("plain two\r", 1), ("/retry think\r", 1.2),
+                   ("/think medium\r", 0.6), BYE], "--config", str(no_servers(data)), think=None)
+    base = warm_ups() - start
+
+    data, start = fresh_dir("thinking"), warm_ups()
+    _, out = session(data, [STARTUP, ("hello there\r", 1), (shift_right, 0.4), (shift_left, 0.2), (shift_left, 2.2),
+                            ("and now\r", 1), ("/retry think\r", 1.2), ("/think medium\r", 0.6), BYE],
+                     "--config", str(no_servers(data)), think=None)
+    check("thinking xhigh." in out and think_of("hello there") == ["xhigh"], f"xhigh by default: {out[:300]}")
+    check("[thinking xhigh: the most careful, for this chat" in out and "[thinking medium, for this chat" in out
+          and "[thinking low, for this chat" in out, f"Shift+→ / Shift+← step the level: {out[-900:]}")
+    check(think_of("and now") == ["low", "xhigh"], f"the next message and /retry think use it: {think_of('and now')}")
+    check(warm_ups() - start == base + 1, f"one warm-up after the keys stop, not one per key: {warm_ups() - start} vs {base}")
+    check(json.loads((data / "settings.json").read_text()) == {"think": "medium"}, "/think saves its level, the keys don't")
+
+    _, out = session(data, [STARTUP, ("again\r", 1), ("/think\r", 0.5), BYE], "--config", str(no_servers(data)),
+                     think=None)
+    check("thinking medium." in out and think_of("again") == ["medium"], f"the next session uses it: {out[:300]}")
+    check("[thinking medium] /think off|auto|low|medium|xhigh changes it" in out, "/think alone shows the level")
+    _, out = session(data, [STARTUP, ("third\r", 1), BYE], "--config", str(no_servers(data)), "--think", "off",
+                     think=None)
+    check(think_of("third") == [False] and json.loads((data / "settings.json").read_text()) == {"think": "medium"},
+          "--think is for that session only")
+
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        levels = [o.Chat._level(types.SimpleNamespace(levels=None), "xhigh", "old:7b"),
+                  o.Chat._level(types.SimpleNamespace(levels=[False, "low", "xhigh"]), "xhigh", "new:7b"),
+                  o.Chat._level(types.SimpleNamespace(levels=None), False, "old:7b")]
+    check(levels == [True, "xhigh", False] and "old:7b has no xhigh thinking level" in said.getvalue(),
+          f"a model without the level uses its default: {levels} {said.getvalue()!r}")
+
+
+@test
 def chat_ids_resume():
     data = fresh_dir("ids")
     config = str(no_servers(data))
@@ -1348,6 +1397,47 @@ def emacs_shows_pictures_beside_the_chat():
     check('(beside t reused t chat "*chat*" windows 2)' in out,
           f"the picture shows beside the chat, which keeps the cursor: {out[-600:]}")
     check(f'(viewed ("{d}/pics/b.png"))' in out, f"only the chat's picture reaches the viewer: {out[-600:]}")
+
+
+EMACS_KEYS = r"""
+(add-to-list 'load-path (car (file-expand-wildcards (expand-file-name "~/.emacs.d/elpa/vterm-*"))))
+(add-to-list 'load-path (expand-file-name "emacs" project))
+(require 'ollama-web)
+(setq ollama-web-command (format "%s %s %s" python (expand-file-name "keys.py" dir) (expand-file-name "keys" dir)))
+(defun got () (let ((f (expand-file-name "keys" dir)))
+                (and (file-exists-p f) (with-temp-buffer (insert-file-contents f) (buffer-string)))))
+(let ((buf (ollama-web)) (deadline (+ (float-time) 2)))
+  (while (< (float-time) deadline) (accept-process-output nil 0.1))  ; until it reads the keys
+  (with-current-buffer buf
+    (execute-kbd-macro [S-right])
+    (execute-kbd-macro [S-left])
+    (ollama-web-keys-mode -1)  ; vterm alone
+    (execute-kbd-macro [S-right])))
+(let ((deadline (+ (float-time) 10)))
+  (while (and (null (got)) (< (float-time) deadline)) (accept-process-output nil 0.2)))
+(princ (format "KEYS %s\n" (got)))
+"""
+
+
+@test
+def emacs_sends_shift_arrows_to_the_chat():
+    emacs = shutil.which("emacs") or "/Applications/Emacs.app/Contents/MacOS/Emacs"
+    if not os.access(emacs, os.X_OK) or not list(Path("~/.emacs.d/elpa").expanduser().glob("vterm-*")):
+        print("      (skipped: needs Emacs with the vterm package)")
+        return
+    d = fresh_dir("emacs-keys")
+    (d / "keys.py").write_text("import os, select, sys, time, tty\ntty.setraw(0)\ndata, end = b'', time.monotonic() + 4\n"
+                               "while time.monotonic() < end:\n    if select.select([0], [], [], 0.1)[0]:\n"
+                               "        data += os.read(0, 64)\nopen(sys.argv[1] + '.tmp', 'w').write(data.hex())\n"
+                               "os.rename(sys.argv[1] + '.tmp', sys.argv[1])\n")
+    setup = f"(setq project {str(PROJECT)!r} dir {str(d)!r} python {PYTHON!r})".replace("'", '"')
+    res = subprocess.run([emacs, "-Q", "--batch", "--eval", setup, "--eval", f"(progn {EMACS_KEYS})"],
+                         capture_output=True, text=True, timeout=60, env={**os.environ, "INSIDE_EMACS": ""})
+    out = res.stdout + res.stderr
+    keys = bytes.fromhex(out.split("KEYS ")[-1].split()[0]) if "KEYS " in out and "KEYS nil" not in out else None
+    check(keys and keys.startswith(b"\x1b[1;2C\x1b[1;2D"), f"Shift+→ / Shift+← reach the chat with Shift: {keys!r} {out[-400:]}")
+    check(keys and keys[len(b"\x1b[1;2C\x1b[1;2D"):] in (b"\x1b[C", b"\x1bOC"),
+          f"(vterm alone sends a plain arrow, so ollama-web-keys-mode is needed): {keys!r}")
 
 
 @test

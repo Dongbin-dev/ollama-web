@@ -58,7 +58,8 @@ def run(case, case_path, host=None, chats_dir=None):
         raise SystemExit(f"no saved chat has the ID {case['chat']} (use --chats to point at another folder)")
     path, data = found
     kept = data.get("messages", []) if case.get("upto") is None else data["messages"][:case["upto"]]
-    think = "on" if case.get("think") else "off"
+    think = case.get("think")  # true/false, or a level: "low", "medium", "xhigh"
+    think = think if isinstance(think, str) else "on" if think else "off"
     context = case.get("context", ollama_web.DEFAULT_CONTEXT)
     need = sum(ollama_web.rough_tokens(m) for m in kept) + len(case["question"]) // 3
     if need > REPLAY_ROOM * context:
@@ -121,13 +122,13 @@ def run(case, case_path, host=None, chats_dir=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("name", help="a case in tests/replays/NAME.json, or a path to one")
-    ap.add_argument("--think", choices=["on", "off"], help="override the case's thinking on/off")
+    ap.add_argument("--think", choices=["on", "off", "low", "medium", "xhigh"], help="override the case's thinking")
     ap.add_argument("--host", help="Ollama URL (default ollama_web.OLLAMA_HOST)")
     ap.add_argument("--chats", help="a folder of saved chats (default ~/.ollama_web/chats)")
     args = ap.parse_args()
     case_path, case = load_case(args.name)
     if args.think:
-        case["think"] = args.think == "on"
+        case["think"] = {"on": True, "off": False}.get(args.think, args.think)
     sys.exit(run(case, case_path, host=args.host, chats_dir=args.chats))
 
 

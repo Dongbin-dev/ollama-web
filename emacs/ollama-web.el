@@ -8,6 +8,9 @@
 ;;   M-x ollama-web-send-file    put this buffer's file path into the chat: the model reads code files
 ;;                               with its tools, and images and PDFs are attached
 ;;
+;; In the chat, Shift+right / Shift+left give the model more or less thinking for that chat
+;; (`ollama-web-keys-mode' sends them with the Shift, which vterm alone drops).
+;;
 ;; Pictures the model shows (a diagram it draws, a picture from the web) open in a window beside the
 ;; chat, or in Preview when Emacs runs in a terminal: the chat asks vterm for `ollama-web-show-picture'
 ;; with an escape sequence (`vterm-eval-cmds').
@@ -38,6 +41,28 @@
   :type 'string)
 
 (defconst ollama-web-buffer-name "*ollama-web*")
+
+(defun ollama-web-think-more ()
+  "Give the model more thinking for this chat (Shift+right at its prompt)."
+  (interactive)
+  (vterm-send-key "<right>" t))
+
+(defun ollama-web-think-less ()
+  "Give the model less thinking for this chat (Shift+left at its prompt)."
+  (interactive)
+  (vterm-send-key "<left>" t))
+
+(defvar ollama-web-keys-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [S-right] #'ollama-web-think-more)
+    (define-key map [S-left] #'ollama-web-think-less)
+    map)
+  "Keys of the chat's buffer.")
+
+(define-minor-mode ollama-web-keys-mode
+  "Send Shift+right and Shift+left to the chat with their Shift.
+Without it vterm sends them as plain arrows, which only move the cursor."
+  :keymap ollama-web-keys-mode-map)
 
 (defun ollama-web--buffer ()
   "The chat's buffer, if its process is still running."
@@ -81,7 +106,9 @@ continues the most recent one."
       (when-let* ((old (get-buffer ollama-web-buffer-name)))
         (kill-buffer old))  ; a chat that has exited
       (let ((vterm-shell (concat ollama-web-command (if resume " --resume" ""))))
-        (setq buf (vterm ollama-web-buffer-name))))
+        (setq buf (vterm ollama-web-buffer-name)))
+      (with-current-buffer buf
+        (ollama-web-keys-mode 1)))
     (pop-to-buffer-same-window buf)
     buf))
 
