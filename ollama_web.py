@@ -45,6 +45,7 @@ from pathlib import Path
 
 import claude_code
 import pictures
+import voice
 from servers.documents import is_pdf, pdf_text
 from servers import instructions as instruction_files
 from servers.images import find_file, image_problem, load_image
@@ -56,6 +57,7 @@ try:
     from mcp.shared._httpx_utils import create_mcp_http_client
     from mcp.types import ElicitResult
     from prompt_toolkit import PromptSession
+    from prompt_toolkit.document import Document
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.key_binding import KeyBindings
     from wcwidth import wcswidth, wcwidth  # installed with prompt_toolkit
@@ -1120,7 +1122,7 @@ def run_update_plan(chat, args):
 
 
 def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tools_off=False, think_first=False,
-           think_at_checks=False, local_tools=None, prefix="", max_tools=None, stop_at=None):
+           think_at_checks=False, local_tools=None, prefix="", max_tools=None, stop_at=None, on_text=None):
     """Run model turns until it stops calling tools; prints output as it streams.
 
     local_tools: ollama-web's own tools (name -> function(args) -> text, or (text, base64 images)), run instead
@@ -1128,6 +1130,7 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     tools_off: a tool call gets "tools are off" back instead of running (e.g. rewriting Claude's answer, where
     the model should only use the text it has); after two tries the answer ends.
     prefix: printed before every tool-call line (e.g. the helper's steps, dim and indented).
+    on_text: called with the answer's text as it streams in (e.g. to read it aloud), and "\n" after each step.
     max_tools: at most this many tool calls. A call past it gets "tools are off" back (the tool list stays
     unchanged, so the cache stays) and the answer ends at once with "stopped_for_tools", so the caller can ask
     for the answer: a model that wants more tools rarely writes one by itself (a helper asked twice more).
@@ -1171,11 +1174,15 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
                         in_think = False
                     content += msg["content"]
                     printer.write(msg["content"])
+                    if on_text:
+                        on_text(msg["content"])
                 tool_calls += msg.get("tool_calls") or []
                 sys.stdout.flush()
         if not stats:  # a complete answer ends with a "done" message
             raise OllamaError("Ollama stopped mid-answer (the connection closed early)")
         printer.finish()
+        if on_text and content:
+            on_text("\n")  # the step's last line is whole
         if in_think:
             sys.stdout.write(RESET + "\n")
         if content and not content.endswith("\n") and (tool_calls or verbose):
@@ -1463,6 +1470,8 @@ COMMANDS = {  # name -> (arguments, what it does)
     "/think": ("[off|on|low|medium|xhigh|auto]", "thinking: slower, more careful answers (auto: at the steps that decide most)"),
     "/retry": ("[think]", "answer your last message again (think: with thinking on)"),
     "/claude": ("[new|full] TASK", "have Claude Code do TASK in ~/code; you get the useful part of its answer"),
+    "/voice": ("", "say your message (or hold F5 while speaking); it is sent when you finish"),
+    "/speak": ("[on|voice|off]", "read answers aloud: every one, those to what you said (default), or none"),
     "/copy": ("[code [N]]", "copy the last answer, or its last (or Nth) code block"),
     "/undo": ("", "take back the last file change the model made"),
     "/model": ("[NAME]", "list installed models, or switch this chat to one"),
@@ -1628,6 +1637,17 @@ def copy_to_clipboard(text):
         raise OllamaError(f"couldn't copy: {describe(e)} (pbcopy is macOS only)") from None
 
 
+def with_heard(typed, heard):
+    """typed (a Document: what was typed before /voice or Option+V) with the words heard put where its cursor
+    was, the cursor after them; None if both are empty."""
+    if not heard:
+        return typed if typed.text else None
+    before, after = typed.text_before_cursor, typed.text_after_cursor
+    before += " " if before and not before[-1].isspace() else ""
+    after = (" " if after and not after[0].isspace() else "") + after
+    return Document(before + heard + after, cursor_position=len(before + heard))
+
+
 class PrivateFileHistory(FileHistory):
     """↑ history in HISTORY_FILE that stops writing to the file while private is set (/private)."""
 
@@ -1656,6 +1676,8 @@ class Chat:
         self.claude_session = None  # the Claude Code conversation /claude continues
         self.copies = []  # names of the full versions of this chat saved at compaction (_move_full_chat)
         self._listing = []  # the chats /resume showed last, for /resume N
+        self.voice, self.speaker = voice.Voice(DATA_DIR / "voice"), voice.Speaker()  # /voice and Option+V, /speak
+        self.heard = False  # the last /voice (or F5) heard words
         self._warming, self._notes = [], []
         self._configure(opts.model, capabilities, THINK_LEVELS[opts.think])
 
@@ -1779,7 +1801,7 @@ class Chat:
             stats = answer(self.hub, self.cfg, self.messages, self.opts.verbose, self.markdown,
                            self.loaded_context or self.cfg.num_ctx, tools_off, think_first=hard,
                            think_at_checks=self.auto_think, local_tools=self.local_tools,
-                           stop_at=self.opts.compact_at)
+                           stop_at=self.opts.compact_at, on_text=self.speaker.feed)
         except BaseException as e:
             turn = range(turn_start, len(self.messages))
             check = next((i for i in turn if self.messages[i] == {"role": "user", "content": DONE_CHECK}), None)
@@ -1807,6 +1829,14 @@ class Chat:
         self.tokens = stats["estimated_tokens"]
         self.save()
         return stats
+
+    def listen(self, typed):
+        """/voice, F5 and Option+V: record what the user says. Returns typed with the words heard (see with_heard);
+        self.heard says whether there were any."""
+        self.speaker.stop()  # or the microphone hears it
+        heard = self.voice.listen(lambda label: Waiting(True, label))
+        self.heard = bool(heard)
+        return with_heard(typed, heard)
 
     def save(self):
         """Write the chat (without the system prompt, which is rebuilt on resume), replacing the file atomically."""
@@ -2062,6 +2092,7 @@ class Chat:
             printer.finish()
             print("\n")
             self.messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": result.answer}]
+            self.speaker.feed(result.answer + "\n")  # read aloud, if this answer is (Speaker.begin)
             self.save()
             return None
         message = {"role": "user", "content": f"{asked}{CLAUDE_ANSWER}{cut_middle(result.answer, MAX_ATTACH_CHARS)}"
@@ -2238,6 +2269,8 @@ class Chat:
             for name, (args, text) in [*COMMANDS.items(), ("/bye", ("", "exit (or Ctrl-D)"))]:
                 print(f"  {f'{name} {args}':<36}{text}")
             print(f"{DIM}  Option+Enter (or Esc, Enter) starts a new line; a paste stays one message.{RESET}")
+            print(f"{DIM}  Hold F5 (the microphone key) or Option+V while you speak, or tap it to start and again to "
+                  f"finish, like /voice.{RESET}")
         elif cmd == "/clear":
             # A new system prompt, so notes added with /remember apply from now on.
             self.messages = [{"role": "system", "content": self._system()}]
@@ -2278,6 +2311,16 @@ class Chat:
             self.export(arg)
         elif cmd == "/private":
             self.set_private(arg)
+        elif cmd == "/speak":
+            if arg not in ("", "on", "voice", "off"):
+                print("usage: /speak [on|voice|off]")
+                return
+            self.speaker.mode = arg or self.speaker.mode
+            if self.speaker.mode == "off":
+                self.speaker.stop()
+            said = {"on": "every answer is read aloud", "voice": "answers to what you say (F5) are read aloud",
+                    "off": "answers aren't read aloud"}[self.speaker.mode]
+            print(f"{DIM}[{said}; your next message or Ctrl-C stops one. /speak on|voice|off changes it]{RESET}")
         elif cmd == "/remember":
             if not arg:
                 print("usage: /remember TEXT")
@@ -2381,13 +2424,27 @@ def check_context(session, stats):
     return False, None
 
 
-def new_line_keys():
-    """Option+Enter (sent as Esc, Enter) adds a line to the message instead of sending it."""
+class VoiceKey:
+    """What the prompt returns when F5 or Option+V is pressed: the text typed so far (a Document, with its cursor)."""
+
+    def __init__(self, document):
+        self.document = document
+
+
+def prompt_keys():
+    """Option+Enter (sent as Esc, Enter) adds a line to the message instead of sending it. F5 (the key with the
+    microphone on a Mac keyboard) or Option+V (Esc, v) records the message (/voice): the prompt ends with a VoiceKey,
+    and starts again with the words heard."""
     keys = KeyBindings()
 
     @keys.add("escape", "enter")
     def _(event):
         event.current_buffer.insert_text("\n")
+
+    @keys.add("f5")
+    @keys.add("escape", "v")
+    def _(event):
+        event.app.exit(result=VoiceKey(event.current_buffer.document))
 
     return keys
 
@@ -2424,30 +2481,52 @@ def chat(hub, opts, capabilities, resume=None):
         session.history = PrivateFileHistory(HISTORY_FILE)
         session.history.private = session.private
         # Line editing, ↑ for earlier messages, and bracketed paste: a pasted log stays one message.
-        read = PromptSession(history=session.history, key_bindings=new_line_keys(), prompt_continuation="... ").prompt
+        read = PromptSession(history=session.history, key_bindings=prompt_keys(), prompt_continuation="... ").prompt
 
     ruled = True  # nothing to set apart before the first prompt
+    draft = None  # the next prompt's text: what was typed before a recording that heard nothing
     while True:
         if not ruled:  # a line under each answer, so the next >>> is easy to find in a long scrollback
             print(f"{DIM}{'─' * max(10, shutil.get_terminal_size().columns - 1)}{RESET}")  # -1: no wrap
             ruled = True
         try:
-            line = read(">>> ").strip()
+            line = read(">>> ", default=draft) if draft else read(">>> ")
         except KeyboardInterrupt:  # like `ollama run`: Ctrl-C drops what was typed or pasted, not the chat
-            print(f"{DIM}Use Ctrl-D or /bye to exit.{RESET}")
+            if session.speaker.stop():
+                print(f"{DIM}[stopped reading aloud]{RESET}")
+            else:
+                print(f"{DIM}Use Ctrl-D or /bye to exit.{RESET}")
+            draft = None
             continue
         except EOFError:
             print()
             break
+        draft, voiced = None, False
+        if not isinstance(line, VoiceKey) and line.split(maxsplit=1)[:1] == ["/voice"]:
+            line = VoiceKey(Document(line.strip().removeprefix("/voice").strip()))  # typed after it comes first
+        if isinstance(line, VoiceKey):  # F5 or Option+V, or /voice: what was said is sent at once
+            message = session.listen(line.document)
+            if not session.heard:
+                draft = message  # nothing heard: what was typed comes back
+                continue
+            line, voiced = message.text, True
+            print(f">>> {line}")
+            if session.history:
+                session.history.append_string(line)  # for ↑, to fix and send again
+        line = line.strip()
         if not line:
             continue
-        ruled = False
+        session.speaker.stop()  # the last answer's, if it's still being read
         cmd, arg = (line.split(maxsplit=1) + [""])[:2]
+        ruled = False
         if cmd in ("/bye", "/exit", "/quit"):
             break
         is_command = cmd in COMMANDS  # anything else, e.g. a dragged-in /Users/... image path, is a message
         started = time.monotonic()
         kept = " The tools that already ran are kept; say \"continue\" to let the model finish."
+        mode = session.speaker.mode
+        if (not is_command or cmd in ("/retry", "/claude")) and (mode == "on" or mode == "voice" and voiced):
+            session.speaker.begin()  # read aloud as it's written
         try:
             if cmd == "/retry":
                 stats = session.retry(arg.strip())
@@ -2459,16 +2538,20 @@ def chat(hub, opts, capabilities, resume=None):
             else:
                 stats = session.ask(line)
             after_answer(session, stats)
+            session.speaker.end()
         except KeyboardInterrupt:
+            session.speaker.stop()
             print(RESET + "\n[interrupted]" + (kept if session.partial else ""))
             continue
         except Exception as e:  # e.g. Ollama restarted or ran out of memory: say so and keep the conversation
+            session.speaker.end()
             again = kept if session.partial else "" if is_command and cmd not in ("/retry", "/claude") \
                 else " Press ↑ to send it again."
             print(f"{RESET}\n{RED}[error: {error_text(e)}]{RESET}{again}")
             continue
         if opts.notify_after and time.monotonic() - started >= opts.notify_after:
             notify(time.monotonic() - started)
+    session.speaker.stop()
     session.resume_hint()
 
 

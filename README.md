@@ -84,6 +84,21 @@ isn't installed, startup says so and lists the installed ones.
   line shows it's working (`[reading the chat... 5s]` while a first prompt waits for the startup pre-read: model
   load and, for `--resume`, the chat; minutes for a big one), and answers that take 45s or more end with a macOS notification
   (`--notify-after`).
+- Voice: hold F5 (the key with the microphone; also Option+V) while you say your message, and let go; or tap it,
+  speak, and tap it again (or press Enter; `/voice` starts it too). What you said is sent at once, after what
+  you had typed, and shows as `>>> ...`; ↑ brings it back to fix and send again, and Ctrl-C stops the answer.
+  Ctrl-C while it listens cancels (`C-c C-c` in Emacs vterm). A terminal never hears a key let go, but a held key repeats, so the recording ends half a second after
+  the repeats stop. The answer to what you said is read aloud as it is written, a sentence at a time (macOS
+  `say`, a Chinese voice for Chinese), without code blocks or link addresses; your next message, F5 or Ctrl-C
+  stops it. `/speak on` reads
+  every answer, `/speak off` none, `/speak voice` goes back to the default.
+  It all stays on this Mac: a small app of ollama-web's own records the microphone (built once with `swiftc`
+  from `mic.swift` into `~/.ollama_web/voice/`; the first time, macOS asks whether "ollama-web Mic" may use
+  the microphone), and Whisper turns the recording into text in about a second, in the language you speak
+  (large-v3-turbo through whisper.cpp; 874 MB, downloaded on first use). The recording is deleted at once.
+  The app is needed because a program in a terminal counts as the terminal app, and Emacs.app can't be given
+  the microphone. If it hears nothing, check System Settings > Sound > Input; if macOS said no, allow it in
+  System Settings > Privacy & Security > Microphone.
 - `/retry` answers your last message again; `/retry think` does it with thinking on. Thinking is `auto` by
   default: the model thinks for the first step of a message that looks hard (errors, code, "why", math,
   design), and in long tool chains only at the steps that decide most, not at every one (~2,500 tokens, a few
@@ -189,9 +204,10 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
   in for the model to read. The chat's pictures open beside it through vterm (`vterm-eval-cmds`); `init.el`
   registers that, so it also works when `ollama-web` was started from a shell in vterm. Only image files in
   `~/.ollama_web/pictures/` are shown, since any program in a vterm can ask.
-- `.venv/bin/python tests/run.py` runs the tests (about 6 minutes): unit checks and chats against a fake
+- `.venv/bin/python tests/run.py` runs the tests (about 7 minutes): unit checks and chats against a fake
   Ollama (`tests/fake_ollama.py`). They don't use the model or the network, and keep all their files in a
-  temporary folder.
+  temporary folder. The exception is voice input: it runs the real microphone app (reading a file `say` made,
+  not the microphone) and Whisper's smallest model, downloaded once (78 MB) into `scratch/whisper/`.
   - Replays: `.venv/bin/python tests/replay.py NAME [--think on|off] [--host URL] [--chats DIR]` asks a saved
     chat a question at a chosen point, with today's rules and settings, and checks the answer against
     `expect`/`reject` regexes, so a change to the rules or to ollama-web can be tried on a real failure

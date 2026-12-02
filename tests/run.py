@@ -1,7 +1,9 @@
 """Tests for ollama-web: unit checks, and chats against a fake Ollama (tests/fake_ollama.py).
 
 No model, no network, and nothing outside a temporary folder: chats, notes, input history and undo
-copies go there, and /copy and notifications use fake pbcopy and osascript commands.
+copies go there, and /copy, notifications and /speak use fake pbcopy, osascript and say commands. The
+exception is voice input: it runs the real microphone app (reading an audio file `say` made, not the
+microphone) and the real Whisper with its smallest model, downloaded once (78 MB) into scratch/whisper/.
 
     .venv/bin/python tests/run.py          # everything, about 6 minutes
     .venv/bin/python tests/run.py paste    # only tests whose name contains "paste"
@@ -121,15 +123,30 @@ esac
 """
 
 
+FAKE_SAY = """#!/bin/sh
+# Records what it is asked to say (macOS say reads it from stdin). An ECHO answer "takes" 20 s to say, unless
+# stopped, so a test can stop it; anything else is said at once.
+trap 'echo STOPPED >> {said}; exit 0' TERM
+echo "SAY $*" >> {said}
+text=$(cat)
+printf '%s\\n' "$text" >> {said}
+echo "END" >> {said}
+case "$text" in
+  *ECHO*) sleep 20 & wait ;;
+esac
+"""
+
+
 def fake_bin():
-    """Stand-ins for pbcopy, osascript and claude that write to files, so tests don't touch the clipboard or
-    the screen, or start a real (billed) Claude Code session."""
+    """Stand-ins for pbcopy, osascript, claude and say that write to files, so tests don't touch the clipboard,
+    the screen or the speakers, or start a real (billed) Claude Code session."""
     bin_dir = TMP / "bin"
     if not bin_dir.exists():
         bin_dir.mkdir()
         (bin_dir / "pbcopy").write_text(f"#!/bin/sh\ncat > {TMP}/clipboard.txt\n")
         (bin_dir / "osascript").write_text(f"#!/bin/sh\necho \"$@\" >> {TMP}/notifications.txt\n")
         (bin_dir / "claude").write_text(FAKE_CLAUDE.format(calls=TMP / "claude-calls.txt"))
+        (bin_dir / "say").write_text(FAKE_SAY.format(said=TMP / "said.txt"))
         for f in bin_dir.iterdir():
             f.chmod(0o755)
     # AI_SANDBOX_ACTIVE=1: run `claude` directly (the fake one), never the real ai-sandbox. Not INSIDE_EMACS, even
@@ -1872,6 +1889,230 @@ def replay_checks_a_saved_chat_against_the_fake():
           f"a chat too big for the context isn't replayed: {res.returncode}, {(res.stdout + res.stderr)[-300:]}")
     for f in set(replays.glob(f"{case.stem}-*.md")) - before:
         f.unlink()
+
+
+# --- Voice ----------------------------------------------------------------------------------------
+
+VOICE = {}  # built once per run: the microphone app, the tiny Whisper model, and the speech files
+
+
+def voice_fixture():
+    """The real microphone app (built by voice.Voice), Whisper's tiny model (scratch/whisper/), and audio files:
+    a sentence `say` speaks, and silence. Whisper runs once first, so later runs don't wait for Metal to
+    compile its shaders."""
+    if VOICE:
+        return VOICE
+    import hashlib, wave
+    import voice
+    build = TMP / "voice-build"
+    voice.Voice(build).ensure_app()
+    model = PROJECT / "scratch" / "whisper" / "ggml-tiny.bin"
+    if not model.exists():
+        model.parent.mkdir(parents=True, exist_ok=True)
+        part = model.with_name("ggml-tiny.bin.part")
+        urllib.request.urlretrieve("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin", part)
+        sha = hashlib.sha256(part.read_bytes()).hexdigest()
+        check(sha == "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21", f"tiny model: {sha}")
+        part.rename(model)
+    sentence = TMP / "sentence.wav"
+    subprocess.run(["/usr/bin/say", "-o", str(sentence), "--data-format=LEI16@16000",
+                    "Please list the files on my desktop."], check=True, timeout=60)
+    silence = TMP / "silence.wav"
+    with wave.open(str(silence), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+        w.writeframes(b"\0\0" * 16000 * 2)
+    raw = TMP / "warm.raw"
+    with wave.open(str(sentence)) as w:
+        raw.write_bytes(w.readframes(w.getnframes()))
+    subprocess.run([PYTHON, "-I", str(PROJECT / "voice.py"), "transcribe", str(model), str(raw), str(TMP / "warm.json")],
+                   capture_output=True, timeout=300)
+    VOICE.update(app=build / voice.APP_NAME, model=model, sentence=sentence, silence=silence)
+    return VOICE
+
+
+def voice_data(name, app=None):
+    """A test folder whose voice folder has the microphone app (a copy of the built one, or app)."""
+    data = fresh_dir(name)
+    shutil.copytree(app or voice_fixture()["app"], data / "voice" / "ollama-web Mic.app", symlinks=True)
+    return data
+
+
+def voice_env(audio):
+    v = voice_fixture()
+    return {"OLLAMA_WEB_MIC_FILE": str(audio), "OLLAMA_WEB_WHISPER_MODEL": str(v["model"])}
+
+
+def left_behind(data):
+    """Recordings and jobs a voice session left in its folder (it should leave none)."""
+    folder = data / "voice"
+    return sorted(p.name for p in folder.glob("rec-*")) + sorted(p.name for p in (folder / "jobs").glob("*"))
+
+
+def mic_running(data):
+    return subprocess.run(["pgrep", "-f", str(data / "voice")], capture_output=True).returncode == 0
+
+
+@test
+def voice_text_for_speaking_and_prompt():
+    import voice
+    import ollama_web as o
+    from prompt_toolkit.document import Document
+    said = voice.speech_text((
+        "Here is **the plan** with `code`:\n\n## Steps\n- first *step*\n- second\n\n| Name | Count |\n|---|---|\n"
+        "| alpha | 1 |\n\n```python\nx = **literal**\n```\nDone, see [docs](https://example.com/docs) or "
+        "https://example.com/raw and my_snake_case_name."))
+    check(said == "Here is the plan with code:\nSteps.\nfirst step.\nsecond.\nName, Count.\nalpha, 1.\n"
+                  "Done, see docs or and my_snake_case_name.", f"Markdown marks, code and addresses go: {said!r}")
+    voices = ("Albert              en_US    # Hello! My name is Albert.\n"
+              "Meijia              zh_TW    # 你好，我叫美佳。\n"
+              "Eddy (Chinese (China mainland)) zh_CN    # 你好！我叫Eddy。\n")
+    reader = voice.SpeechText()  # as it streams in, a character at a time
+    stream = ("Hello there. How are you?\n```py\nx = 1. y\n```\n| a. b | c |\n- item one. item two\n"
+              "2. Second step. 你好。再见")
+    pieces = [p for ch in stream for p in reader.feed(ch)] + reader.finish()
+    check(pieces == ["Hello there.", "How are you?", "a. b, c.", "item one.", "item two.", "Second step.", "你好。",
+                     "再见"], f"read a sentence at a time, without code; table rows and list numbers whole: {pieces}")
+    check(voice.chinese_voice(voices) == "Eddy (Chinese (China mainland))", "a mainland Chinese voice first")
+    check(voice.chinese_voice(voices.splitlines()[0]) is None, "no Chinese voice")
+    check(voice.meter(0.0) == "▯" * 10 and voice.meter(1.0) == "▮" * 10, "the loudness bar")
+    typed = Document("fix the bug", cursor_position=7)
+    heard = o.with_heard(typed, "login")
+    check((heard.text, heard.cursor_position) == ("fix the login bug", 13), f"words go where the cursor was: {heard}")
+    check(o.with_heard(Document("ask "), "why").text == "ask why", "no double space")
+    check(o.with_heard(Document(""), "") is None and o.with_heard(Document("kept"), "").text == "kept",
+          "nothing heard: what was typed stays")
+
+
+@test
+def answers_are_read_while_they_are_written():
+    import voice
+    said = TMP / "said.txt"
+    said.unlink(missing_ok=True)
+    path = os.environ["PATH"]
+    os.environ["PATH"] = fake_bin()["PATH"]  # the fake say
+    speaker = voice.Speaker()
+    try:
+        heard = lambda: said.read_text() if said.exists() else ""
+        wait = lambda want: next((True for _ in range(40) if want in heard() or time.sleep(0.05)), False)
+        speaker.begin()
+        speaker.feed("First sentence. Second")
+        check(wait("First sentence."), f"the first sentence is read before the answer goes on: {heard()!r}")
+        check("Second" not in heard(), f"not half a sentence: {heard()!r}")
+        speaker.feed(" one is ECHO here.\n")
+        speaker.end()
+        check(wait("Second one is ECHO here."), f"then the next: {heard()!r}")
+        check(speaker.stop() and wait("STOPPED"), f"stop ends what is being read: {heard()!r}")
+        speaker.feed("Not read.\n")  # outside begin() and end()
+        time.sleep(0.5)
+        check("Not read" not in heard(), f"nothing is read after stop: {heard()!r}")
+    finally:
+        os.environ["PATH"] = path
+        speaker.stop()
+
+
+@test
+def voice_input_types_what_was_said():
+    data = voice_data("voice")
+    said = TMP / "said.txt"
+    said.unlink(missing_ok=True)
+    start = len(OLLAMA.requests())
+    # Tapped: F5 after typing, F5 again once the sentence (~2.5 s) is over; what was said is sent at once.
+    f5 = ESC + "[15~"
+    _, out = session(data, [STARTUP, ("Hi there", 0.5), (f5, 5), (f5, 7), BYE],
+                     "--config", str(no_servers(data)), env=voice_env(VOICE["sentence"]))
+    sent = [r["msgs"][-1][1] for r in OLLAMA.requests()[start:]]
+    check("● listening" in out and "let go of F5" in out, f"it shows it's listening: {out[-1500:]}")
+    check(len(sent) == 1 and re.match(r"Hi there please list the files on my desktop", sent[0], re.I),
+          f"one message: what was typed, then the words heard: {sent} {out[-1500:]}")
+    check(re.search(r">>> Hi there please list the files", out, re.I), f"it shows what it sends: {out[-1500:]}")
+    check(re.search(r"^\+Hi there please list the files", (data / "history").read_text(), re.I | re.M),
+          "it's in the history, for ↑")
+    check(left_behind(data) == [] and not mic_running(data), f"no recording is kept: {left_behind(data)}")
+    check(said.exists() and said.read_text().count("SAY") == 1 and "ECHO" in said.read_text(),
+          f"the answer to what was said is read aloud: {said.read_text() if said.exists() else None}")
+
+    # Held: F5 repeats while it is held (here every 0.09 s, after 0.6 s, like macOS); when the repeats stop it was
+    # let go, and the recording ends by itself. A typed message first: its answer isn't read aloud.
+    said.unlink()
+    start = len(OLLAMA.requests())
+    hold = [(f5, 0.6)] + [(f5, 0.09)] * 40
+    _, out = session(data, [STARTUP, ("typed first\r", 2), *hold, ("", 7), BYE],
+                     "--config", str(no_servers(data)), env=voice_env(VOICE["sentence"]))
+    sent = [r["msgs"][-1][1] for r in OLLAMA.requests()[start:]]
+    check(len(sent) == 2 and sent[0] == "typed first" and re.match(r"please list the files on my desktop", sent[1], re.I),
+          f"letting go of F5 ends the recording: {sent} {out[-1500:]}")
+    text = said.read_text() if said.exists() else ""
+    check(text.count("SAY") == 1, f"only the answer to what was said is read aloud: {text}")
+
+
+@test
+def voice_cancel_silence_and_no_microphone():
+    data = voice_data("voice-cancel")
+    stale = data / "voice" / "rec-999999-0dead"  # an ollama-web killed while recording (no such process)
+    stale.mkdir()
+    (data / "voice" / "jobs").mkdir()
+    (data / "voice" / "jobs" / f"{stale.name}.json").write_text(json.dumps({"dir": str(stale), "pid": 999999}))
+    start = len(OLLAMA.requests())
+    _, out = session(data, [STARTUP, ("/voice\r", 2.5), ("\x03", 1.5), BYE], "--config", str(no_servers(data)),
+                     env=voice_env(VOICE["sentence"]))
+    check("[cancelled]" in out and len(OLLAMA.requests()) == start, f"Ctrl-C cancels; nothing is sent: {out[-800:]}")
+    check(left_behind(data) == [] and not mic_running(data), f"cancelled: nothing kept, the app ended: {left_behind(data)}")
+    _, out = session(data, [STARTUP, ("/voice\r", 3), ("\r", 4), BYE], "--config", str(no_servers(data)), env=voice_env(VOICE["silence"]))
+    check("heard nothing" in out and len(OLLAMA.requests()) == start, f"silence isn't sent as words: {out[-800:]}")
+
+    # The microphone is off for the app (System Settings): an app like it that only says so.
+    import voice
+    fake = fresh_dir("fake-mic") / "ollama-web Mic.app"
+    (fake / "Contents" / "MacOS").mkdir(parents=True)
+    with open(fake / "Contents" / "Info.plist", "wb") as f:
+        import plistlib
+        plistlib.dump({"CFBundleIdentifier": "local.ollama-web.test-mic", "CFBundleExecutable": "mic",
+                       "CFBundlePackageType": "APPL", "LSUIElement": True,
+                       "OllamaWebSource": voice.source_hash()}, f)
+    script = fake / "Contents" / "MacOS" / "mic"
+    script.write_text('#!/bin/sh\njobs="$(dirname "$0")/../../../jobs"\nfor job in "$jobs"/*.json; do\n'
+                      '  dir=$(sed -E \'s/.*"dir": "([^"]*)".*/\\1/\' "$job")\n'
+                      '  mv "$job" "$dir/job.json" && echo denied > "$dir/status" && exit 0\ndone\n')
+    script.chmod(0o755)
+    data = voice_data("voice-denied", app=fake)
+    _, out = session(data, [STARTUP, ("/voice\r", 4), BYE], "--config", str(no_servers(data)), env=voice_env(VOICE["sentence"]))
+    check("Privacy & Security > Microphone" in re.sub(r"\s+", " ", out) and len(OLLAMA.requests()) == start,
+          f"says where to allow the microphone: {out[-800:]}")
+    check(left_behind(data) == [], f"nothing kept: {left_behind(data)}")
+
+
+@test
+def speak_reads_answers_aloud():
+    data = fresh_dir("speak")
+    said = TMP / "said.txt"
+    said.unlink(missing_ok=True)
+    _, out = session(data, [STARTUP, ("/speak on\r", 0.5), ("md\r", 3), ("next one\r", 3), ("/speak off\r", 1),
+                            ("quiet now\r", 3), BYE], "--config", str(no_servers(data)))
+    text = said.read_text() if said.exists() else ""
+    first = text.split("ECHO")[0]  # what was said of the md answer, in pieces as it was written
+    check("every answer is read aloud" in out, f"/speak on says so: {out[-600:]}")
+    check("the plan with code:" in first and "alpha, 1" in first and "Done, see docs." in first,
+          f"the first answer is read, as text: {text}")
+    check(not any(bad in first for bad in ("**", "literal", "https://", "|", "##")),
+          f"without Markdown, code or addresses: {first}")
+    check("ECHO" in text and "STOPPED" in text.split("ECHO", 1)[1], f"the next message stops it: {text}")
+    check("quiet now" not in text and "ECHO lines=1 chars=9" not in text, f"/speak off: no more: {text}")
+
+    # The next message stops it at once, not only when its answer is read: here it fails (no answer to read), and
+    # the session ends without /bye, so nothing else stops it.
+    said.unlink()
+    session(data, [STARTUP, ("/speak on\r", 0.5), ("next one\r", 2), ("boom\r", 2)], "--config", str(no_servers(data)))
+    text = said.read_text()
+    check(text.count("SAY") == 1 and text.endswith("END\nSTOPPED\n"), f"the next message stops it at once: {text}")
+
+    # Option+V stops it too, or the microphone would hear it. The recording is cancelled and the session ends
+    # without /bye, so nothing else stops the answer being read.
+    data = voice_data("speak-voice")
+    said.unlink()
+    session(data, [STARTUP, ("/speak on\r", 0.5), ("next one\r", 2), (ESC + "v", 3), ("\x03", 1.5)],
+            "--config", str(no_servers(data)), env=voice_env(VOICE["sentence"]))
+    text = said.read_text()
+    check(text.count("SAY") == 1 and text.endswith("END\nSTOPPED\n"), f"Option+V stops the answer being read: {text}")
 
 
 # --- Runner ---------------------------------------------------------------------------------------
