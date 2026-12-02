@@ -17,6 +17,7 @@ tokens, writes the answer to scratch/replays/NAME-TIME.md, and exits non-zero if
 
     .venv/bin/python tests/replay.py mayax-caret
     .venv/bin/python tests/replay.py mayax-caret --think off --host http://127.0.0.1:11434 --chats DIR
+    .venv/bin/python tests/replay.py lyons-first-spelling  # the letters the user spelled (l-y-o-n-s), not "Lions"
 
 This uses the real model and takes minutes per run (the 93k-token mayax-caret replay took 21 minutes
 with thinking).
@@ -78,7 +79,7 @@ def run(case, case_path, host=None, chats_dir=None):
         chat._wait_for_warm_up()
         question = case["question"]
         # today's system prompt, the kept messages, then the question; nothing is saved
-        chat.messages = [chat.messages[0], *kept, {"role": "user", "content": question}]
+        chat.messages = [chat.messages[0], *kept, ollama_web.user_message(question, chat.cfg.vision)]  # as ask() does
         chat.unsaved = True
         print(f"[replaying {path.stem}: {len(kept)} messages, thinking {think}]")
         started = time.monotonic()

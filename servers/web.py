@@ -1,14 +1,17 @@
 """MCP server that gives a model web access: web_search and web_fetch (web pages and PDFs).
 
 web_search uses Ollama's web search API when OLLAMA_API_KEY is set (a free key from
-https://ollama.com/settings/keys; queries then go to ollama.com), and DuckDuckGo otherwise or if that fails; Bing
-when DuckDuckGo blocks automated searches (a bot check) or finds nothing.
+https://ollama.com/settings/keys; queries then go to ollama.com), and DuckDuckGo otherwise or if that fails. When
+DuckDuckGo blocks automated searches (a bot check: often behind a company VPN, whose one address many people share)
+or finds nothing, it tries DuckDuckGo Lite, then Brave Search, then Bing. Results that don't mention any of the
+search's words come with a note, so the model doesn't take a failed search for "it doesn't exist".
 web_fetch reads pages directly, and opens them in a real browser (Google Chrome, or Playwright's Chromium) when
 a site blocks simple readers with a bot check or the page needs JavaScript.
 """
 
 import base64
 import contextlib
+import html
 import http.client
 import json
 import math
@@ -112,13 +115,13 @@ class _DDGParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         cls = attrs.get("class", "")
-        if tag == "a" and "result__a" in cls:
+        if tag == "a" and ("result__a" in cls or "result-link" in cls):  # DuckDuckGo's page, or its Lite one
             href = attrs.get("href", "")
             # DDG sometimes wraps links: //duckduckgo.com/l/?uddg=<real url>
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
             self.results.append({"title": "", "url": qs.get("uddg", [href])[0], "snippet": ""})
             self._field = "title"
-        elif "result__snippet" in cls and self.results:
+        elif ("result__snippet" in cls or "result-snippet" in cls) and self.results:
             self._field = "snippet"
 
     def handle_endtag(self, tag):
@@ -142,9 +145,12 @@ def ollama_search(query, max_results):
     return [{"title": r.get("title", ""), "url": r.get("url", ""), "snippet": r.get("content", "")} for r in results]
 
 
-def duckduckgo_search(query, max_results):
-    body = urllib.parse.urlencode({"q": query}).encode()
-    page = http_get("https://html.duckduckgo.com/html/", data=body)
+def duckduckgo_search(query, max_results, lite=False):
+    """lite: DuckDuckGo Lite, which answered in real chats while the other page was blocking (2026-12-01)."""
+    if lite:
+        page = http_get("https://lite.duckduckgo.com/lite/?" + urllib.parse.urlencode({"q": query}))
+    else:
+        page = http_get("https://html.duckduckgo.com/html/", data=urllib.parse.urlencode({"q": query}).encode())
     parser = _DDGParser()
     parser.feed(page)
     results = [r for r in parser.results if "duckduckgo.com/y.js" not in r["url"]][:max_results]  # skip ads
@@ -205,25 +211,76 @@ def bing_search(query, max_results):
     return found[:max_results]
 
 
+def brave_search(query, max_results):
+    """Brave Search's results. Its links go through search.brave.com/go/...; web_fetch follows them (brave_target)."""
+    page = http_get("https://search.brave.com/search?" + urllib.parse.urlencode({"q": query}))
+    results = []
+    for block in page.split('data-type="web"')[1:]:
+        link = re.search(r'<a href="([^"]+)"', block)
+        title = re.search(r'class="title[^"]*"[^>]*title="([^"]*)"', block)
+        snippet = re.search(r'class="content[^"]*"[^>]*>(.*?)</div>', block, re.DOTALL)
+        if not (link and title):
+            continue
+        url = html.unescape(link.group(1))
+        results.append({"title": html.unescape(title.group(1)),
+                        "url": "https://search.brave.com" + url if url.startswith("/go/") else url,
+                        "snippet": html.unescape(re.sub(r"<[^>]*>", "", snippet.group(1))) if snippet else ""})
+    return [r for r in results if r["url"].startswith(("http://", "https://"))][:max_results]
+
+
+def brave_target(url):
+    """Where a Brave Search result link (search.brave.com/go/...) leads: its page names the address."""
+    found = re.search(r'class="destination[^"]*" href="(https?://[^"]+)"', http_get(url))
+    if not found:
+        raise ToolError(f"{url}: Brave didn't say where this link leads; fetch the site's own address instead")
+    return html.unescape(found.group(1))
+
+
+SEARCHES = (("DuckDuckGo Lite", lambda q, n: duckduckgo_search(q, n, lite=True)), ("Brave", brave_search),
+            ("Bing", bing_search))  # in this order when DuckDuckGo blocks the search or finds nothing
+
+
 def free_search(query, max_results):
-    """DuckDuckGo's results, or Bing's when DuckDuckGo blocks the search (a bot check, seen often) or finds nothing."""
+    """DuckDuckGo's results, or the first of SEARCHES with any when it blocks the search or finds nothing."""
     try:
         results, blocked = duckduckgo_search(query, max_results), None
     except ToolError as e:  # its bot check, or it can't be reached
         results, blocked = [], e
     if results:
         return results
-    try:
-        results, problem = bing_search(query, max_results), "Bing found nothing"
-    except ToolError as e:
-        results, problem = [], f"Bing failed too ({e})"
-    if results or not blocked:
-        if results and blocked:
-            print(f"{blocked}; searched with Bing", file=sys.stderr)  # in ollama-web's logs/web.log
-        return results
+    problems = []
+    for name, search in SEARCHES:
+        try:
+            results = search(query, max_results)
+        except ToolError as e:
+            problems.append(f"{name} failed ({e})")
+            continue
+        if results:
+            if blocked:
+                print(f"{blocked}; searched with {name}", file=sys.stderr)  # in ollama-web's logs/web.log
+            return results
+        problems.append(f"{name} found nothing")
+    if not blocked:
+        return []
     hint = "" if OLLAMA_API_KEY else (" (with a free ollama.com API key in OLLAMA_API_KEY, searches use Ollama's "
                                       "web search instead)")
-    raise ToolError(f"Search is unavailable for now: {blocked}, and {problem}{hint}")
+    raise ToolError(f"Search is unavailable for now: {blocked}; {', '.join(problems)}{hint}")
+
+
+def off_topic(query, results):
+    """No result mentions two of the query's words (or half, for a short query): e.g. Bing answering a search it
+    takes for a bot's with unrelated pages (seen: "Lyons Gulch Recreation Site" gave genealogy pages of people named
+    Lyons, "Lions Galach Recreation Site" the Detroit Lions). Chinese and Japanese have no spaces between words, so
+    their two-character pieces count."""
+    words = set()
+    for word in re.findall(r"\w+", query.lower()):
+        if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", word):
+            words.update(word[i:i + 2] for i in range(len(word) - 1))
+        elif len(word) >= 3 and word not in STOPWORDS:
+            words.add(word)
+    texts = [f"{r['title']} {r['snippet']} {r['url']}".lower() for r in results]
+    best = max((sum(w in text for w in words) for text in texts), default=0)
+    return bool(words) and best < min(2, math.ceil(len(words) / 2))
 
 
 @mcp.tool(structured_output=False, annotations=READS)
@@ -240,7 +297,10 @@ def web_search(query: str, max_results: int = 5) -> str:
         results = free_search(query, max_results)
     if not results:
         return "No results."
-    return "\n\n".join(
+    note = ("[None of these results mention the search's words: the search engine may be answering automated "
+            "searches with unrelated pages. Don't take this to mean it doesn't exist: try other words, or tell the "
+            "user the search isn't working.]\n\n") if off_topic(query, results) else ""
+    return note + "\n\n".join(
         f"{i}. {one_line(r['title'], 200)}\n{r['url']}\n{one_line(r['snippet'], MAX_SNIPPET_CHARS)}"
         for i, r in enumerate(results, 1)
     )
@@ -406,6 +466,8 @@ def web_fetch(
         if not re.match(r"[\w-]+(\.[\w-]+)+(/|$)", url):  # e.g. python.org/downloads gets https://
             raise ToolError("web_fetch takes a web address (http:// or https://)")
         url = "https://" + url
+    if urllib.parse.urlparse(url).hostname == "search.brave.com" and urllib.parse.urlparse(url).path.startswith("/go/"):
+        url = brave_target(url)  # a Brave Search result's link
     try:
         text = page_text(url)
         blocked = None

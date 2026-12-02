@@ -588,33 +588,71 @@ def web_browser_fallback():
 
 
 @test
-def web_search_falls_back_to_bing():
-    # DuckDuckGo's bot check blocked 8 of 70 searches in real chats (and every search on 2026-11-30); Bing answered.
-    import base64, contextlib, html, io, web
+def web_search_falls_back_when_blocked():
+    # DuckDuckGo's bot check blocked 8 of 70 searches in real chats, every search on 2026-11-30, and 31 in
+    # logs/web.log by 2026-12-02 (behind the company VPN); its Lite page still answered, Brave answered from the
+    # same address, and Bing answered with unrelated pages ("Lyons Gulch Recreation Site": genealogy pages).
+    import base64, html, io, web
     target = base64.urlsafe_b64encode(b"https://docs.python.org/3/x.html").decode().rstrip("=")
     link = html.escape(f"https://www.bing.com/ck/a?!&&p=1f&u=a1{target}&ntb=1")
     bing = (f'<ol id="b_results"><li class="b_algo"><h2><a href="{link}">Coroutines &amp; tasks</a></h2><div '
-            'class="b_caption"><p class="b_lineclamp2">1 day ago · How to <strong>time out</strong> …<a href="#">Read '
-            'more</a></p></div></li><li class="b_ad"><h2><a href="https://ad.example/">An ad</a></h2><p>Buy</p></li>'
-            '<li class="b_algo"><h2><a href="https://example.com/b">Second</a></h2><p>Its text</p></li></ol>')
-    pages = {"ddg": '<div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div>', "bing": bing}
-    old = web.http_get
-    web.http_get = lambda url, data=None, timeout=20: pages["ddg" if "duckduckgo" in url else "bing"]
+            'class="b_caption"><p class="b_lineclamp2">1 day ago · How to set an asyncio <strong>timeout</strong> …'
+            '<a href="#">Read more</a></p></div></li><li class="b_ad"><h2><a href="https://ad.example/">An ad</a>'
+            '</h2><p>Buy</p></li><li class="b_algo"><h2><a href="https://example.com/b">Second</a></h2><p>Its text'
+            '</p></li></ol>')
+    blocked = '<div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div>'
+    lite = ('<table><tr><td>1.&nbsp;</td><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.blm.gov'
+            '%2Flyons&amp;rut=1" class=\'result-link\'>Lyons Gulch Boat Launch | BLM</a></td></tr><tr><td></td>'
+            '<td class=\'result-snippet\'>Lyons Gulch Recreation Site is 3.8 miles up</td></tr></table>')
+    brave = ('<div class="snippet svelte-jmfu5f" data-pos="1" data-type="web" data-keynav="true"><div class="result-'
+             'body"><a href="/go/v1/AbC_1" target="_self" class="svelte-14r20fy l1"><div>Recreation.gov</div><div '
+             'class="title search-snippet-title line-clamp-1 svelte-14r20fy" title="Lyons Gulch Boat Launch &amp; '
+             'Site">Lyons Gulch Boat Launch &amp; Site</div></a><div class="generic-snippet"><div class="content '
+             'desktop-default-regular t-primary">Lyons Gulch is <strong>a free BLM site</strong>.<!----></div></div>'
+             '</div></div>')
+    go = ('<p>The link you followed is sending you to <strong class="host">www.recreation.gov</strong>: <a class='
+          '"destination svelte-12edz7s" href="https://www.recreation.gov/camping/poi/261829">https://www.recreation'
+          '.gov/camping/poi/261829</a></p>')
+    pages = {"ddg": blocked, "lite": blocked, "brave": "<html></html>", "go": go, "bing": bing}
+
+    def page(url):
+        return pages["lite" if "lite.duckduckgo" in url else "ddg" if "duckduckgo" in url else
+                     "go" if "brave.com/go/" in url else "brave" if "brave.com" in url else "bing"]
+
+    old = web.http_get, web.page_text, sys.stderr
+    web.http_get = lambda url, data=None, timeout=20: page(url)
+    web.page_text = lambda url: f"THE PAGE AT {url}"
+    sys.stderr = log = io.StringIO()  # its notes for logs/web.log
     try:
-        with contextlib.redirect_stderr(io.StringIO()):  # its note for logs/web.log
-            out = web.web_search("asyncio timeout")
-        check(out == "1. Coroutines & tasks\nhttps://docs.python.org/3/x.html\n1 day ago · How to time out …\n\n"
-                     "2. Second\nhttps://example.com/b\nIts text", f"Bing's results, its own links decoded: {out!r}")
-        pages["bing"] = "<html><body>No results</body></html>"
+        out = web.web_search("asyncio timeout")
+        check(out == "1. Coroutines & tasks\nhttps://docs.python.org/3/x.html\n1 day ago · How to set an asyncio "
+                     "timeout …\n\n2. Second\nhttps://example.com/b\nIts text",
+              f"Bing's results when the others find nothing, its own links decoded: {out!r}")
+        check("searched with Bing" in log.getvalue(), f"logged: {log.getvalue()!r}")
+        out = web.web_search("Lyons Gulch Recreation Site")
+        check(out.startswith("[None of these results mention the search's words"),
+              f"results without the search's words come with a note: {out[:120]!r}")
+        pages["brave"] = brave
+        out = web.web_search("Lyons Gulch Recreation Site")
+        check(out == "1. Lyons Gulch Boat Launch & Site\nhttps://search.brave.com/go/v1/AbC_1\nLyons Gulch is a free "
+                     "BLM site.", f"Brave's before Bing's: {out!r}")
+        check(web.web_fetch("https://search.brave.com/go/v1/AbC_1") ==
+              "THE PAGE AT https://www.recreation.gov/camping/poi/261829", "web_fetch follows a Brave link")
+        pages["lite"] = lite
+        out = web.web_search("Lyons Gulch Recreation Site")
+        check(out == "1. Lyons Gulch Boat Launch | BLM\nhttps://www.blm.gov/lyons\nLyons Gulch Recreation Site is "
+                     "3.8 miles up", f"DuckDuckGo Lite's before Brave's: {out!r}")
+        pages.update(lite=blocked, brave="<html></html>", bing="<html><body>No results</body></html>")
         try:
             web.web_search("asyncio timeout")
-            raise AssertionError("no error when both fail")
+            raise AssertionError("no error when all fail")
         except web.ToolError as e:
-            check("DuckDuckGo is blocking" in str(e) and "Bing found nothing" in str(e), f"says both: {e}")
+            check("DuckDuckGo is blocking" in str(e) and "DuckDuckGo Lite failed" in str(e) and "Brave found nothing"
+                  in str(e) and "Bing found nothing" in str(e), f"says what each did: {e}")
         pages["ddg"] = '<a class="result__a" href="https://ddg.example/r">From DuckDuckGo</a>'
         check("From DuckDuckGo" in web.web_search("x"), "DuckDuckGo first when it answers")
     finally:
-        web.http_get = old
+        web.http_get, web.page_text, sys.stderr = old
 
 
 @test
@@ -866,6 +904,21 @@ def thinking_default_keys_and_saved_level():
                   o.Chat._level(types.SimpleNamespace(levels=None), False, "old:7b")]
     check(levels == [True, "xhigh", False] and "old:7b has no xhigh thinking level" in said.getvalue(),
           f"a model without the level uses its default: {levels} {said.getvalue()!r}")
+    check(o.looks_hard("为什么 duckduckgo 会屏蔽啊") and o.looks_hard("是不是那个阀有问题？") and not o.looks_hard("你好"),
+          "with auto, Chinese questions like why-questions count as hard too")
+
+
+@test
+def spelled_words_are_joined_for_the_model():
+    # Told "l-y-o-n-s" (typed, or heard by voice), qwen3.8 searched "Lions" five times, also with a rule against it.
+    import ollama_web as o
+    message = o.user_message("No, the first word is l-y-o-n-s. The second is G-U-L-C-H, recreation site")
+    check(message["content"].endswith("\n\n[Spelled out letter by letter: l-y-o-n-s = lyons, G-U-L-C-H = GULCH. Use "
+                                      "exactly these letters.]"), f"the joined words are added: {message['content']!r}")
+    check(o.spelled_note("L, Y, O, N, S") and o.spelled_note("l y o n s") and o.spelled_note("L.Y.O.N.S"),
+          "with commas, spaces or dots too")
+    check(not any(o.spelled_note(t) for t in ("e.g. this", "i.e. that", "re-run it", "options a, b and c", "x - y",
+                                              "Plan B, a-b")), "not for words and short letter lists")
 
 
 @test

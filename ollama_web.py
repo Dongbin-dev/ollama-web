@@ -1402,6 +1402,19 @@ def attachable_paths(text):
     return found
 
 
+# A word spelled letter by letter: "l-y-o-n-s", "G-U-L-C-H", "L.Y.O.N.S", or "l y o n s" / "L, Y, O, N, S" (4 letters or
+# more, so "a b c" in a sentence isn't one). The model reads single letters badly: told "l-y-o-n-s", it searched
+# "Lions" five times, also with a rule against it; given the joined word, see spelled_note.
+SPELLED = re.compile(r"(?<![\w-])[A-Za-z](?:\s?[-.]\s?[A-Za-z]){2,}(?![\w-])"
+                     r"|(?<![\w,])[A-Za-z](?:(?:,\s*|\s)[A-Za-z]){3,}(?![\w,])")
+
+
+def spelled_note(text):
+    """"[Spelled out letter by letter: l-y-o-n-s = lyons ...]" for the words text spells, or ""."""
+    words = [f"{m.group(0).strip()} = {re.sub(r'[^A-Za-z]', '', m.group(0))}" for m in SPELLED.finditer(text)]
+    return f"[Spelled out letter by letter: {', '.join(words)}. Use exactly these letters.]" if words else ""
+
+
 def user_message(text, vision=True, piped=""):
     """A user message, with the image and PDF files whose paths it mentions attached, then piped input.
 
@@ -1428,6 +1441,8 @@ def user_message(text, vision=True, piped=""):
     if names:
         # Without this the model tends to open the file again with a tool, re-reading all of it.
         message["content"] += f"\n\n[Already attached, no need to open: {', '.join(names)}]"
+    if spelled := spelled_note(text):
+        message["content"] += f"\n\n{spelled}"
     if images:
         message["images"] = images
     for doc in documents:
@@ -1458,6 +1473,10 @@ idea is probably wrong.
 on it.
 - Don't call a tool for something already in this conversation, such as an attached image or a file you just read.
 - If you can't verify something or aren't sure, say so instead of guessing.
+- Before answering about the user's own project, files or setup, look at them with your tools; don't answer from \
+what such things usually have.
+- When the user disagrees, first check who is right: re-read the source, search, or work it through. If they \
+are, say what was wrong; if not, keep your answer and show why. Don't change an answer only because they objected.
 - Answer exactly what the user asked, briefly. Don't add advice, options or topics they didn't ask for."""
 
 # The model's thinking levels (`ollama show`): True is its default (medium). low/xhigh add a system line.
@@ -1540,7 +1559,10 @@ HARD_QUESTION = re.compile(
     r"|algorithm|complexity|design|architecture|trade-?offs?|compare|plan|step by step|puzzle|riddle|equation"
     r"|median|average|mean|sum|total|percent(age)?|probability|how (many|much|long)|regex|regular expression"
     r"|what does .{0,80}\b(print|output|return))\b"
-    r"|```|[=<>]\s*\d|\d\s*[-+*/%^]\s*\d|\b(def|lambda|return|print|import|SELECT)\b|\bre\.\w+\(", re.IGNORECASE)
+    r"|```|[=<>]\s*\d|\d\s*[-+*/%^]\s*\d|\b(def|lambda|return|print|import|SELECT)\b|\bre\.\w+\("
+    # The same in Chinese, which has no spaces for \b: without these, 2 of 79 steps in a Chinese chat thought.
+    r"|为什么|为何|怎么回事|原因|原理|逻辑|区别|比较|对比|是不是|对不对|错误|报错|调试|计算|多少|证明|推导|设计|架构|算法",
+    re.IGNORECASE)
 
 
 def looks_hard(text):

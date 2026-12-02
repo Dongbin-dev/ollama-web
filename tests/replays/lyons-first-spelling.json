@@ -1,0 +1,14 @@
+{
+ "chat": "ddfbe7c9-fda1-41ec-ad21-d2450059b1ab",
+ "upto": 14,
+ "think": "xhigh",
+ "context": 32768,
+ "question": "Sorry, for length, it's l-y-o-n-s.",
+ "expect": [
+  "lyons"
+ ],
+ "reject": [
+  "\\blions (galach|gulch)",
+  "= ?\\W*lions"
+ ]
+}
