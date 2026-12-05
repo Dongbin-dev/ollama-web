@@ -96,7 +96,9 @@ Type `/help` in the chat for this list.
 | `/private [on\|off]` | stop saving this chat and what you type |
 | `/export [FILE]` | save the chat as a Markdown file |
 | `/remember TEXT` | add a note that every new chat reads; `/notes` shows them |
-| `/claude TASK` | hand a task to Claude Code in `~/code` (costs Claude usage) |
+| `/claude TASK` | hand a task to Claude Code in `~/code` (costs Claude usage); it answers by `claude-rules.md` |
+| `/claude on\|off` | Claude mode: every message goes to Claude Code, in one conversation (one running Claude Code, so only the first message waits for it to start), until `/claude off` |
+| `/claude resume ID` | continue one of your Claude Code sessions (by its session ID); alone, show this chat's |
 | `/model [NAME]` | list models, or switch to one |
 | `/tools` | list the tools the model can use |
 

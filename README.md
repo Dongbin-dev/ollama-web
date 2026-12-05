@@ -129,11 +129,21 @@ isn't installed, startup says so and lists the installed ones.
   another ollama-web made, which it says), after showing the diff; the model is told.
 - `/claude TASK` hands TASK to Claude Code in `~/code`: through `ai-sandbox claude` on a Pinterest laptop,
   else your own `claude`. It runs unattended like your usual Claude sessions
-  (`--dangerously-skip-permissions`), showing each step it takes. A long answer is rewritten by the local
-  model to what you need (results, paths, commands, warnings, questions), from Claude's text only (no
-  tools, no checking of its own); `/claude full` shows all of it.
-  Later `/claude` tasks continue the same Claude conversation, also after `--resume`; `/claude new TASK`
-  starts over. Every task uses Claude (and its cost); only you can start one, not the local model.
+  (`--dangerously-skip-permissions`), showing each step it takes, and its answer as it writes it. One
+  Claude Code process serves the whole conversation, so only its first message waits for Claude Code to
+  start (its hooks, MCP servers and the sandbox: about 4 s). Its answer is Claude's own:
+  `claude-rules.md` here tells it to answer with only the answer, plus a next step or a question when one
+  is really useful (no narration, recaps, praise or offers). Add your own rules to that file; only
+  ollama-web's runs read it (`--append-system-prompt`), not your other Claude sessions.
+  **`/claude on`** is Claude mode: every message you type or say goes to Claude Code (the prompt is
+  `claude>>> `), until `/claude off`; commands still work, and the local model sees what was said when you
+  go back to it. `/claude on` starts Claude Code at once, while you type; `/claude off` ends it, and shows
+  the conversation's session ID (also shown when you quit): `claude --resume ID` in `~/code` continues it in
+  Claude Code itself. Later `/claude` tasks, and `/claude on` after `/claude off`, continue the same Claude
+  conversation, also after `--resume`; `/claude new [TASK]` starts over. `/claude resume ID` continues one of
+  your own Claude Code sessions instead (any folder's, by its session ID; close it in the other Claude Code
+  first); `/claude resume` alone shows this chat's. Every task uses Claude (and its cost); only you can start one, not the
+  local model.
 - Every chat is saved after each answer, under an ID like Claude Code's session IDs (a UUID), shown when you
   quit: `[resume this chat with: ollama-web --resume ID]`. `/resume` lists recent chats with their IDs,
   `/resume WORD` searches them, and `/resume N` or `/resume ID` continues one; `/clear` starts a new chat and

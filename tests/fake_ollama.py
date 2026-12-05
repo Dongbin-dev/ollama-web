@@ -109,12 +109,6 @@ class H(BaseHTTPRequestHandler):
                                        "prompt_eval_count": used if used is not None else sum(len(m["content"]) for m in msgs[1:]) // 4,
                                        "eval_count": 5})
         first_user = next((m["content"] for m in reversed(msgs) if m["role"] == "user"), "")
-        if msgs[-1]["role"] == "tool" and last.startswith("Tools are off") and first_user not in ("COUNT MANY",):
-            # the /claude rewrite refused a tool
-            line({"message": {"role": "assistant", "content": "REWRITE OK"}}); return done()
-        if msgs[-1]["role"] == "user" and "please-call-a-tool" in last:
-            call = {"function": {"name": "run_command", "arguments": {"command": "echo should-not-run", "cwd": "."}}}
-            line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
         if msgs[-1]["role"] == "user" and last in ("COUNT FILES", "COUNT MANY"):  # the helper's first request: list
             call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
             line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)

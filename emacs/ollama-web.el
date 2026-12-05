@@ -139,13 +139,14 @@ shows that thinking; C-c C-o shows the last answer's thinking in the chat."
 
 (defun ollama-web--at-prompt-p (buf)
   "Whether the chat in BUF shows its input prompt.
-That is \">>> \", or \"... \" on a later line of a message."
+That is \">>> \" (\"claude>>> \" in Claude mode), or \"... \" on a later line of a
+message."
   (with-current-buffer buf
     (save-excursion
       (goto-char (point-max))
       (skip-chars-backward " \t\n")
       (beginning-of-line)
-      (looking-at "\\(>>>\\|\\.\\.\\.\\) "))))
+      (looking-at "\\(\\(claude\\)?>>>\\|\\.\\.\\.\\) "))))
 
 (defun ollama-web--wait-for-prompt (buf)
   "Wait up to a minute for the chat in BUF to show its prompt."

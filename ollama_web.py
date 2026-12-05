@@ -956,6 +956,76 @@ class Thinking:
             self.ticker.stop()
 
 
+class ClaudeOutput:
+    """Shows a Claude Code answer as it comes in (ask_claude): its text formatted as Markdown, a grey line for each
+    tool it uses, its thinking as a Thinking line, and "[waiting for Claude Code... 5s]" while nothing comes,
+    e.g. while it starts or runs a command."""
+
+    def __init__(self, live, on_text=None, on_thought=None):
+        self.live, self.on_text, self.on_thought = live, on_text, on_thought
+        self.printer = self.thought = self.waiting = None
+        self.shown = False  # some of the answer's text was shown
+
+    def _wait(self):
+        self.waiting = Waiting(self.live, "waiting for Claude Code").__enter__()
+
+    def _quiet(self):
+        if self.waiting:
+            self.waiting.stop()
+            self.waiting = None
+
+    def _end_thought(self):
+        if self.thought:
+            self.thought.end()
+            self.thought = None
+
+    def _end_text(self):
+        if self.printer:
+            self.printer.finish()
+            print()
+            if self.on_text:
+                self.on_text("\n")  # the text's last line is whole
+            self.printer = None
+
+    def thinking(self, text):
+        self._quiet()
+        self._end_text()
+        if not self.thought:
+            self.thought = Thinking(self.live, "", self.on_thought)
+        self.thought.feed(text)
+        sys.stdout.flush()
+
+    def text(self, text):
+        self._quiet()
+        self._end_thought()
+        if not self.printer:
+            self.printer = MarkdownPrinter(self.live)
+        self.printer.write(text)
+        self.shown = self.shown or bool(text.strip())
+        sys.stdout.flush()
+        if self.on_text:
+            self.on_text(text)
+
+    def step(self, text):
+        self._quiet()
+        self._end_thought()
+        self._end_text()
+        print(f"{DIM}  claude: {visible(text)}{RESET}", flush=True)
+        self._wait()  # while the tool runs
+
+    def __enter__(self):
+        self._wait()
+        return self
+
+    def __exit__(self, *exc):
+        """The answer is over, or stopped (Ctrl-C, an error): end its lines."""
+        self._quiet()
+        if self.thought and self.thought.ticker:
+            self.thought.ticker.stop()  # stopped while thinking: no "thought for" line
+        self.thought = None
+        self._end_text()
+
+
 TOOL_LOOP_STOP = 0.92  # share of the context after which a tool loop stops before asking the model again
 SHORTEN_OVER = 1500  # an old tool result longer than this is cut to its start and end before compacting
 SHORTEN_KEEP = 600  # characters kept from the start of an old tool result
@@ -1180,8 +1250,8 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
 
     local_tools: ollama-web's own tools (name -> function(args) -> text, or (text, base64 images)), run instead
     of the MCP hub.
-    tools_off: a tool call gets "tools are off" back instead of running (e.g. rewriting Claude's answer, where
-    the model should only use the text it has); after two tries the answer ends.
+    tools_off: a tool call gets "tools are off" back instead of running (e.g. a helper asked to answer from what
+    it read); after two tries the answer ends.
     prefix: printed before every tool-call line (e.g. the helper's steps, dim and indented).
     on_text: called with the answer's text as it streams in (e.g. to read it aloud), and "\n" after each step.
     on_thought: called with each step's thinking and its seconds; only a line shows it (Thinking).
@@ -1562,7 +1632,8 @@ COMMANDS = {  # name -> (arguments, what it does)
     "/think": ("[off|auto|low|medium|xhigh]", "how much the model thinks: more is slower and more careful (default "
                "xhigh); kept for later chats. Shift+←/→ change it for this chat"),
     "/retry": ("[think]", "answer your last message again (think: with the most thinking)"),
-    "/claude": ("[new|full] TASK", "have Claude Code do TASK in ~/code; you get the useful part of its answer"),
+    "/claude": ("[on|off|new|resume ID] [TASK]", "have Claude Code do TASK in ~/code; /claude on sends every "
+                "message to it; resume ID continues one of your Claude Code sessions"),
     "/voice": ("", "say your message (or hold F5 while speaking); it is sent when you finish"),
     "/speak": ("[on|voice|off]", "read answers aloud: every one, those to what you said (default), or none"),
     "/copy": ("[code [N]]", "copy the last answer, or its last (or Nth) code block"),
@@ -1579,15 +1650,9 @@ COMMANDS = {  # name -> (arguments, what it does)
     "/help": ("", "show this list"),
 }
 SUMMARY_PREFIX = "[Summary of our conversation so far]"
-CLAUDE_ASKED = "[I asked Claude Code: "  # starts the message that carries a /claude task and its answer
-CLAUDE_ANSWER = "\n\nClaude Code's answer:\n"
-CLAUDE_FILTER = """\
-Above is Claude Code's answer to a task I gave it. Rewrite it for me with only what I need: results, decisions, \
-file paths, commands, numbers, links, warnings, and any question Claude asks me. Start with the answer in one \
-line, then short bullets; keep code only when it is the answer. Keep links as [short label](address). Drop \
-narration, restated context, apologies and offers. Use only Claude's answer: don't check it, don't add your own \
-comments, and don't call tools."""
-CLAUDE_SHORT = 600  # Claude answers up to this long are shown as they are, without the local model
+CLAUDE_ASKED = "[I asked Claude Code: "  # starts the message that carries a /claude task; Claude's answer follows
+CLAUDE_RULES = HERE / "claude-rules.md"  # how Claude Code answers here; only ollama-web's runs read it
+CLAUDE_PROMPT = "claude>>> "  # the prompt in Claude mode (/claude on)
 UNDO_DIR = DATA_DIR / "undo"  # servers/code.py --undo-dir (mcp.json) saves what each file change replaced here
 MAX_UNDO_DIFF_LINES = 150
 # Questions that usually deserve thinking, for /think auto: code and its output, errors, reasoning, design,
@@ -1697,6 +1762,19 @@ def startup_folders():
         return []
 
 
+def claude_folder():
+    """Where /claude runs Claude Code: ~/code, else your home folder."""
+    return Path.home() / "code" if (Path.home() / "code").is_dir() else Path.home()
+
+
+def claude_rules():
+    """The rules in claude-rules.md for Claude Code, without its <!-- notes --> for the user ("" if it's gone)."""
+    try:
+        return re.sub(r"<!--.*?-->", "", CLAUDE_RULES.read_text(), flags=re.S).strip()
+    except OSError:
+        return ""
+
+
 def project_instructions():
     """The instruction files (OLLAMA.md, AGENTS.md or CLAUDE.md, like Claude Code's CLAUDE.md) of the folder
     ollama-web started in and the folders above it, for the system prompt. Imports must be in your home folder."""
@@ -1770,6 +1848,8 @@ class Chat:
         self.pending_notes = []  # e.g. "[I undid ...]", added to the next message so the model knows
         self.plan = []  # the current task plan, kept by update_plan and carried through compaction
         self.claude_session = None  # the Claude Code conversation /claude continues
+        self.claude_mode = False  # /claude on: every message goes to Claude Code
+        self.claude_conversation = None  # the running Claude Code process for claude_session (ask_claude)
         self.copies = []  # names of the full versions of this chat saved at compaction (_move_full_chat)
         self._listing = []  # the chats /resume showed last, for /resume N
         self.voice, self.speaker = voice.Voice(DATA_DIR / "voice"), voice.Speaker()  # /voice and Option+V, /speak
@@ -1944,7 +2024,7 @@ class Chat:
         self.pending_notes = []
         return stats
 
-    def _answer(self, message, tools_off=False):
+    def _answer(self, message):
         """Add message and the model's answer to the chat, then save it.
 
         On an error or Ctrl-C: if tools already ran (files changed, commands ran), the turn is kept up to
@@ -1961,7 +2041,7 @@ class Chat:
         try:
             self._wait_for_warm_up()
             stats = answer(self.hub, self.cfg, self.messages, self.opts.verbose, self.markdown,
-                           self.loaded_context or self.cfg.num_ctx, tools_off, think_first=hard,
+                           self.loaded_context or self.cfg.num_ctx, think_first=hard,
                            think_at_checks=self.auto_think, local_tools=self.local_tools,
                            stop_at=self.opts.compact_at, on_text=self.speaker.feed, on_thought=self._thought)
         except BaseException as e:
@@ -2023,6 +2103,7 @@ class Chat:
         self.path, self.title, self.tokens = path, data.get("title", ""), data.get("tokens", 0)
         self.partial, self.pending_notes, self.unsaved = False, [], self.private
         self.plan = data.get("plan", [])  # a plan survives compaction and resume; old chats have none
+        self.end_claude()  # another chat's Claude Code conversation
         self.claude_session = data.get("claude_session")
         self.copies = list(data.get("copies", []))
         # Web content in it can steer the model, so --yes stays paused (the flag also survives /compact).
@@ -2172,6 +2253,14 @@ class Chat:
     def resume_hint(self):
         if self.saved_id():
             print(f"{DIM}[resume this chat with: ollama-web --resume {self.saved_id()}]{RESET}")
+        self.claude_hint()
+
+    def claude_hint(self):
+        """Where Claude Code itself continues this chat's Claude conversation (e.g. once ollama-web is closed)."""
+        if self.claude_session:
+            folder = claude_folder()
+            print(f"{DIM}[Claude Code conversation {self.claude_session}: `claude --resume {self.claude_session}` "
+                  f"in {tilde(folder) if folder != Path.home() else '~'} continues it]{RESET}")
 
     def switch_model(self, name):
         if not name:
@@ -2199,10 +2288,8 @@ class Chat:
             print("Nothing to retry yet.")
             return None
         message, previous = self.messages[last], self.messages[last:]
-        # A long answer of Claude Code's is rewritten with the tools off, as /claude does; a short one is Claude's own.
-        rewrite = message["content"].startswith(CLAUDE_ASKED)
-        if rewrite and CLAUDE_ANSWER not in message["content"]:
-            print("That answer is Claude Code's own; /claude TASK asks it again.")
+        if message["content"].startswith(CLAUDE_ASKED):  # the local model shouldn't try Claude's task instead
+            print("That answer is Claude Code's; /claude TASK asks it again.")
             return None
         if any(m["role"] == "tool" and m["content"] not in (BEFORE_CHANGE, TOOLS_OFF) and m.get("tool_name") not in
                self.local_tools and not self.hub.read_only.get(m.get("tool_name")) for m in previous):
@@ -2212,10 +2299,8 @@ class Chat:
         think, auto = self.cfg.think, self.auto_think
         if arg == "think":
             self.cfg.think, self.auto_think = ("xhigh" if "xhigh" in (self.levels or []) else True), False
-        elif rewrite:
-            self.cfg.think, self.auto_think = False, False  # rewriting doesn't need thinking
         try:
-            return self._answer(message, tools_off=rewrite)
+            return self._answer(message)
         except BaseException:
             if len(self.messages) <= last:  # nothing of the new answer was kept: keep the previous one
                 self.messages[last:] = previous
@@ -2224,58 +2309,100 @@ class Chat:
             self.cfg.think, self.auto_think = think, auto
 
     def claude(self, arg):
-        """/claude [new|full] TASK: have Claude Code do TASK, then show the useful part of its answer.
-
-        Returns the local model's stats when it rewrote a long answer, else None.
-        """
+        """/claude on|off: Claude mode, where every message goes to Claude Code (ask_claude), or not.
+        /claude new [TASK]: start a new Claude Code conversation. /claude resume ID: continue that Claude Code
+        conversation (e.g. one of your own sessions). /claude TASK: have Claude Code do TASK."""
         first, _, rest = arg.partition(" ")
-        if first == "full" and not rest:
-            print(self.last_claude_answer() or "No Claude Code answer in this chat yet.")
+        if first in ("on", "off") and not rest.strip():
+            if first == "on":
+                self._claude().start(claude_rules())  # it starts while the user types the first message
+            else:
+                self.end_claude()  # its process ends; /claude on starts it again, in the same conversation
+            self.claude_mode = first == "on"
+            print(f"{DIM}[Claude mode: your messages go to Claude Code, in one conversation; /claude off goes back "
+                  f"to {self.cfg.name}]{RESET}" if self.claude_mode else
+                  f"{DIM}[back to {self.cfg.name}; /claude on goes back to Claude Code]{RESET}")
+            if not self.claude_mode:
+                self.claude_hint()
             return None
+        if first == "resume":
+            return self.resume_claude(rest.strip().lower())
         if first == "new":
+            self.end_claude()
             self.claude_session, arg = None, rest.strip()
+            if not arg:
+                print(f"{DIM}[the next task for Claude Code starts a new conversation]{RESET}")
+                return None
         if not arg:
-            print("usage: /claude [new] TASK, or /claude full")
+            print("usage: /claude TASK, /claude on|off (every message goes to Claude Code, or not), /claude new [TASK], "
+                  "/claude resume SESSION_ID")
             return None
-        cwd = Path.home() / "code" if (Path.home() / "code").is_dir() else Path.home()
-        print(f"{DIM}[asking Claude Code{' (same conversation)' if self.claude_session else ''} in {tilde(cwd)}; "
-              f"Ctrl-C stops it]{RESET}")
-        step = lambda text: print(f"{DIM}  claude: {visible(text)}{RESET}", flush=True)
-        result = claude_code.run(arg, str(cwd), self.claude_session, step)
-        self.claude_session = result.session_id or self.claude_session
+        return self.ask_claude(arg)
+
+    def resume_claude(self, session_id):
+        """/claude resume ID: /claude continues that Claude Code conversation from now on (any folder's: Claude Code
+        finds it by its ID). /claude resume alone shows this chat's."""
+        if not session_id:
+            if self.claude_session:
+                self.claude_hint()
+            else:
+                print(f"{DIM}[this chat has no Claude Code conversation yet]{RESET}")
+            print("usage: /claude resume SESSION_ID: /claude continues that Claude Code conversation")
+            return None
+        if not claude_code.SESSION_ID.fullmatch(session_id):
+            print(f"Not a Claude Code session ID (like 0a9f04cd-b6ad-4245-b3cd-a9ab3d97c693): {visible(session_id)}")
+            return None
+        if not claude_code.session_exists(session_id):
+            print(f"Claude Code has no conversation {session_id}.")
+            return None
+        self.end_claude()
+        self.claude_session = session_id
+        if self.claude_mode:
+            self._claude().start(claude_rules())  # in Claude mode it goes on at once, in that conversation
+        print(f"{DIM}[/claude continues Claude Code conversation {session_id} now; close it in any other Claude Code "
+              f"first]{RESET}")
+        return None
+
+    def ask_claude(self, task):
+        """Have Claude Code do task, in the conversation /claude had (claude_session), and show its answer as it
+        writes it: claude-rules.md tells it to answer with only what's useful. One Claude Code process serves the
+        conversation (claude_code.Conversation), so only its first message waits for Claude Code to start."""
+        conversation = self._claude()
+        cwd = Path(conversation.cwd)
+        starting = "" if conversation.running else ", starting it"
+        print(f"{DIM}[asking Claude Code{' (same conversation)' if self.claude_session else ''} in {tilde(cwd)}"
+              f"{starting}; Ctrl-C stops it]{RESET}")
+        self.thoughts = []  # Ctrl-O shows this answer's thinking
+        try:
+            with ClaudeOutput(self.markdown, self.speaker.feed, self._thought) as out:
+                result = conversation.ask(task, claude_rules(), out.step, out.text, out.thinking)
+                if not out.shown:  # e.g. an error that came only in the result
+                    out.text(result.answer or "(no answer)")
+        finally:
+            self.claude_session = conversation.session_id or self.claude_session  # also when stopped: Ctrl-C
         problem = ", and said it failed" if result.error else ""
         print(f"{DIM}[Claude Code: {result.turns} turn{'s' if result.turns != 1 else ''}, {result.seconds:.0f}s, "
-              f"${result.cost_usd:.2f}{problem}]{RESET}")
-        asked = f"{CLAUDE_ASKED}{arg}]"
+              f"${result.cost_usd:.2f}{problem}]{RESET}\n")
+        asked = f"{CLAUDE_ASKED}{task}]"
         self.title = self.title or asked  # before the chat is saved
-        if len(result.answer) <= CLAUDE_SHORT:  # short: shown as it is
-            printer = MarkdownPrinter(self.markdown)
-            printer.write(result.answer or "(no answer)")
-            printer.finish()
-            print("\n")
-            self.messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": result.answer}]
-            self.speaker.feed(result.answer + "\n")  # read aloud, if this answer is (Speaker.begin)
-            self.save()
-            return None
-        message = {"role": "user", "content": f"{asked}{CLAUDE_ANSWER}{cut_middle(result.answer, MAX_ATTACH_CHARS)}"
-                                              f"\n\n{CLAUDE_FILTER}"}
-        print(f"{DIM}[the useful part; /claude full shows all of it]{RESET}")
-        think, auto = self.cfg.think, self.auto_think
-        self.cfg.think, self.auto_think = False, False  # rewriting doesn't need thinking
-        try:
-            stats = self._answer(message, tools_off=True)
-        finally:
-            self.cfg.think, self.auto_think = think, auto
-        return stats
+        self.messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": result.answer}]
+        self.save()
+        return None
 
-    def last_claude_answer(self):
-        for i in range(len(self.messages) - 1, 0, -1):
-            content = self.messages[i]["content"]
-            if self.messages[i]["role"] == "user" and content.startswith(CLAUDE_ASKED):
-                if CLAUDE_ANSWER in content:  # a long answer the local model rewrote
-                    return content.split(CLAUDE_ANSWER, 1)[1].removesuffix(f"\n\n{CLAUDE_FILTER}")
-                return self.messages[i + 1]["content"] if i + 1 < len(self.messages) else ""
-        return ""
+    def _claude(self):
+        """The Claude Code conversation for claude_session (its process may not be running yet)."""
+        conversation = self.claude_conversation
+        if not conversation or conversation.session_id != self.claude_session:  # e.g. another chat was resumed
+            self.end_claude()
+            conversation = claude_code.Conversation(str(claude_folder()), self.claude_session)
+            self.claude_conversation = conversation
+        return conversation
+
+    def end_claude(self):
+        """End the running Claude Code process, if there is one; claude_session keeps the conversation."""
+        if self.claude_conversation:
+            self.claude_conversation.close()
+            self.claude_conversation = None
 
     def copy(self, arg):
         reply = next((m["content"] for m in reversed(self.messages) if m["role"] == "assistant" and m["content"].strip()), "")
@@ -2442,6 +2569,7 @@ class Chat:
             self.messages = [{"role": "system", "content": self._system()}]
             self.path, self.title, self.tokens, self.partial = None, "", 0, False
             self.hub.web_seen, self.unsaved, self.claude_session = False, self.private, None
+            self.end_claude()
             self.plan, self.copies = [], []
             self.warm_up()
         elif cmd == "/tools":
@@ -2676,7 +2804,8 @@ def chat(hub, opts, capabilities, resume=None):
             print(f"{DIM}{'─' * max(10, shutil.get_terminal_size().columns - 1)}{RESET}")  # -1: no wrap
             ruled = True
         try:
-            line = read(">>> ", default=draft) if draft else read(">>> ")
+            prompt = CLAUDE_PROMPT if session.claude_mode else ">>> "
+            line = read(prompt, default=draft) if draft else read(prompt)
         except KeyboardInterrupt:  # like `ollama run`: Ctrl-C drops what was typed or pasted, not the chat
             if session.speaker.stop():
                 print(f"{DIM}[stopped reading aloud]{RESET}")
@@ -2696,7 +2825,7 @@ def chat(hub, opts, capabilities, resume=None):
                 draft = message  # nothing heard: what was typed comes back
                 continue
             line, voiced = message.text, True
-            print(f">>> {line}")
+            print(f"{prompt}{line}")
             if session.history:
                 session.history.append_string(line)  # for ↑, to fix and send again
         line = line.strip()
@@ -2721,6 +2850,8 @@ def chat(hub, opts, capabilities, resume=None):
             elif is_command:
                 session.command(cmd, arg.strip())
                 continue
+            elif session.claude_mode:
+                stats = session.ask_claude(line)
             else:
                 stats = session.ask(line)
             after_answer(session, stats)

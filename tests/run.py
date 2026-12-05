@@ -110,16 +110,42 @@ def no_servers(data):
     return path
 
 
-FAKE_CLAUDE = """#!/bin/sh
-# Records its arguments and prints stream-json events like `claude -p --output-format stream-json`.
-echo "$@" >> {calls}
-echo '{{"type":"system","subtype":"init","session_id":"S1"}}'
-echo '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"git status --short"}}}}]}}}}'
-case "$*" in
-  *short*) echo '{{"type":"result","result":"Done: tests pass.","session_id":"S1","num_turns":3,"total_cost_usd":0.42}}' ;;
-  *tooly*) python3 -c "import json; print(json.dumps({{'type': 'result', 'result': 'Long answer, please-call-a-tool. ' * 30, 'session_id': 'S1', 'num_turns': 2, 'total_cost_usd': 0.5}}))" ;;
-  *) python3 -c "import json; print(json.dumps({{'type': 'result', 'result': 'I looked carefully. ' * 40 + 'Changed app.py line 12.', 'session_id': 'S1', 'num_turns': 5, 'total_cost_usd': 1.07}}))" ;;
-esac
+FAKE_CLAUDE = r"""#!/usr/bin/env python3
+# Like `claude -p --input-format stream-json --output-format stream-json`: records its arguments (a JSON list a line,
+# one a start) in CALLS, then answers each message on its input until the input ends, recording each message and its
+# end in MESSAGES. A new conversation is S<n> (its start's number), a --resume one keeps its ID; costs add up as in
+# Claude Code's results. "slow" takes 30 s (for Ctrl-C), "thinkme" thinks first, "errorme" fails with no text.
+import json, sys, os, time
+with open("@CALLS@", "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+args = sys.argv[1:]
+session = args[args.index("--resume") + 1] if "--resume" in args else f"S{len(open('@CALLS@').readlines())}"
+log = lambda **record: open("@MESSAGES@", "a").write(json.dumps({"pid": os.getpid(), **record}) + "\n")
+say = lambda **event: (print(json.dumps(event)), sys.stdout.flush())
+delta = lambda **d: say(type="stream_event", event={"type": "content_block_delta", "index": 0, "delta": d})
+cost = 0.0
+for line in sys.stdin:
+    task = json.loads(line)["message"]["content"]
+    log(session=session, task=task)
+    say(type="system", subtype="init", session_id=session)
+    say(type="assistant", message={"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "git status --short"}}]})
+    if "slow" in task:
+        time.sleep(30)
+    if "thinkme" in task:
+        delta(type="thinking_delta", thinking="Let me THINK it over.")
+        time.sleep(1.2)
+    if "errorme" in task:
+        say(type="result", is_error=True, result="API Error: overloaded", session_id=session, num_turns=1, total_cost_usd=cost)
+        continue
+    answer, turns, price = ("Done: tests pass.", 3, 0.42) if "short" in task else (
+        "I looked carefully. " * 40 + "Changed app.py line 12.", 5, 1.07)
+    for i in range(0, len(answer), len(answer) // 2 + 1):  # in two pieces, as the answer streams
+        delta(type="text_delta", text=answer[i:i + len(answer) // 2 + 1])
+        time.sleep(0.1)
+    say(type="assistant", message={"content": [{"type": "text", "text": answer}]})
+    cost += price
+    say(type="result", result=answer, session_id=session, num_turns=turns, total_cost_usd=round(cost, 2))
+log(ended=True)
 """
 
 
@@ -145,7 +171,8 @@ def fake_bin():
         bin_dir.mkdir()
         (bin_dir / "pbcopy").write_text(f"#!/bin/sh\ncat > {TMP}/clipboard.txt\n")
         (bin_dir / "osascript").write_text(f"#!/bin/sh\necho \"$@\" >> {TMP}/notifications.txt\n")
-        (bin_dir / "claude").write_text(FAKE_CLAUDE.format(calls=TMP / "claude-calls.txt"))
+        (bin_dir / "claude").write_text(FAKE_CLAUDE.replace("@CALLS@", str(TMP / "claude-calls.txt"))
+                                        .replace("@MESSAGES@", str(TMP / "claude-messages.txt")))
         (bin_dir / "say").write_text(FAKE_SAY.format(said=TMP / "said.txt"))
         for f in bin_dir.iterdir():
             f.chmod(0o755)
@@ -1137,26 +1164,115 @@ def yes_pauses_after_web_content_and_partial_turns_are_kept():
     check(any(m[0] == "tool" and "side-effect" in m[1] for m in request["msgs"]), "continue includes what the tool did")
 
 
+def claude_records():
+    """What the fake Claude Code recorded: its starts' arguments, and the messages it got (and its ends)."""
+    calls, messages = TMP / "claude-calls.txt", TMP / "claude-messages.txt"
+    return ([json.loads(c) for c in calls.read_text().splitlines()] if calls.exists() else [],
+            [json.loads(m) for m in messages.read_text().splitlines()] if messages.exists() else [])
+
+
+def forget_claude_records():
+    for name in ("claude-calls.txt", "claude-messages.txt"):
+        (TMP / name).unlink(missing_ok=True)
+
+
 @test
 def claude_bridge():
+    # Every message started a new Claude Code (its hooks, MCP servers and ai-sandbox: ~4 s more than a running one),
+    # and its answer showed only at the end. Now one process serves a conversation, and its answer streams in.
     data = fresh_dir("claude")
-    steps = [STARTUP, ("/claude short task\r", 1.5), ("/claude fix the bug\r", 2), ("/claude full\r", 1),
-             ("/claude new again\r", 2), BYE]
+    forget_claude_records()
+    steps = [STARTUP, ("/claude short task\r", 1.5), ("/claude fix the bug\r", 1.5), ("/claude new again\r", 1.5),
+             ("/claude on\r", 0.5), ("hello claude\r", 1.5), ("/claude off\r", 0.5), ("local one\r", 1.5),
+             ("/claude on\r", 0.5), ("back again\r", 1.5), BYE]
     _, out = session(data, steps, "--config", str(no_servers(data)))
-    check("claude: Bash: git status --short" in out and "Done: tests pass." in out, "progress, then a short answer as is")
-    calls = (TMP / "claude-calls.txt").read_text().splitlines()
-    check(["--resume S1" in c for c in calls] == [False, True, False], f"follow-ups continue; new starts over: {calls}")
-    check("--dangerously-skip-permissions" in calls[0], "runs unattended like the user's Claude sessions")
-    rewrite = [r for r in OLLAMA.requests() if r["msgs"][-1][1].startswith("[I asked Claude Code: fix the bug]")]
-    check(rewrite, "a long answer goes to the local model to rewrite")
-    after_full = out.split(">>> /claude full")[-1].split(">>> /claude new")[0]
-    check("Changed app.py line 12." in after_full, "/claude full shows Claude's whole answer")
+    check("claude: Bash: git status --short" in out and "Done: tests pass." in out, "progress, then the answer")
+    calls, records = claude_records()
+    messages = [(r["pid"], r["session"], r["task"]) for r in records if "task" in r]
+    pids = [m[0] for m in messages]
+    check([m[1:] for m in messages] == [("S1", "short task"), ("S1", "fix the bug"), ("S2", "again"),
+                                        ("S2", "hello claude"), ("S2", "back again")]
+          and pids[0] == pids[1] != pids[2] == pids[3] != pids[4] and len(calls) == 3
+          and not any("--resume" in c for c in calls[:2]) and calls[2][calls[2].index("--resume") + 1] == "S2",
+          f"one process a conversation; /claude new starts a new one; after /claude off, /claude on goes on in it: "
+          f"{messages} {calls}")
+    check(all("--dangerously-skip-permissions" in c and "--input-format" in c for c in calls),
+          "runs unattended like the user's Claude sessions, taking messages on its input")
+    check({r["pid"] for r in records if r.get("ended")} == set(pids), f"no Claude Code is left running: {records}")
+    rules = [c[c.index("--append-system-prompt") + 1] if "--append-system-prompt" in c else "" for c in calls]
+    check(all(r.startswith("# How to answer") and "Next:" in r and "comment marks" not in r for r in rules),
+          f"every run gets claude-rules.md, without its notes for the user: {rules[0][:200]!r}")
+    check(", starting it; Ctrl-C stops it]" in out and "$0.42]" in out and "$1.07]" in out and "$1.49" not in out,
+          f"the first message starts it; each message's own cost: {out[-2500:]!r}")
+    rewrites = [r["msgs"][-1] for r in OLLAMA.requests() if r["msgs"] and r["msgs"][-1][1].startswith("[I asked Claude")]
+    check("I looked carefully." in out and "Changed app.py line 12." in out and not rewrites,
+          f"a long answer is shown as it is, not rewritten by the local model: {rewrites} {out[-1500:]!r}")
+    check("[Claude mode: your messages go to Claude Code" in out and "claude>>> hello claude" in out,
+          "/claude on: messages go to Claude")
+    local = [r for r in OLLAMA.requests() if r["msgs"] and r["msgs"][-1][1] == "local one"]
+    check("[back to fake" in out and ">>> local one" in out and local
+          and any(m[1] == "[I asked Claude Code: hello claude]" for m in local[-1]["msgs"]),
+          "/claude off: back to the local model, which has seen what Claude said")
     saved = [json.loads(p.read_text()) for p in (data / "chats").glob("*.json")]
-    check(any(d.get("claude_session") == "S1" for d in saved), "the Claude session is saved with the chat")
-    data = fresh_dir("claude-tools")
-    _, out = session(data, [STARTUP, ("/claude tooly task\r", 3), BYE], "--config", str(mcp_config(data)), "--yes")
-    check("REWRITE OK" in out and "should-not-run" not in out.split("REWRITE OK")[0].split("[run_command]")[-1:][0]
-          and "│ should-not-run" not in out, "a tool call while rewriting Claude's answer is refused, not run")
+    check(any(d.get("claude_session") == "S2" for d in saved), "the Claude session is saved with the chat")
+    check(out.count("[Claude Code conversation S2: `claude --resume S2` in ") == 2,
+          f"/claude off and quitting say how Claude Code itself continues it: {out[-700:]!r}")
+
+
+@test
+def claude_mode_starts_early_and_goes_on_after_ctrl_c():
+    data = fresh_dir("claude-mode")
+    forget_claude_records()
+    steps = [STARTUP, ("/claude on\r", 1), ("slow one\r", 1.5), ("\x03", 1), ("thinkme please\r", 2.5), ("\x0f", 1),
+             ("errorme\r", 1.5), BYE]
+    _, out = session(data, steps, "--config", str(no_servers(data)))
+    calls, records = claude_records()
+    text = re.sub(r"\n+", "\n", out)
+    asked = re.findall(r"\[asking Claude Code.*?\]", out)
+    check(re.fullmatch(r"\[asking Claude Code in \S+; Ctrl-C stops it\]", asked[0]) and "starting it" in asked[1],
+
+          f"/claude on starts Claude Code before the first message, and after Ctrl-C it starts again: {asked}")
+    killed = [r["pid"] for r in records if r.get("task") == "slow one"]
+    alive = []
+    for pid in killed:
+        try:
+            os.kill(pid, 0)
+            alive.append(pid)
+        except ProcessLookupError:
+            pass
+    check("[interrupted]" in out and len(calls) == 2 and calls[1][calls[1].index("--resume") + 1] == "S1"
+          and killed and not alive, f"Ctrl-C stops it; the next message goes on in the same conversation: {calls}")
+    check("▸ thought for 1s (Ctrl-O shows it)\n" in text and "▾ thought for 1s\nLet me THINK it over." in text
+          and "I looked carefully." in out, f"its thinking shows as a line, Ctrl-O shows it: {text[-2000:]!r}")
+    check("API Error: overloaded" in out and ", and said it failed]" in out, f"an error result shows: {out[-800:]!r}")
+
+
+@test
+def claude_resume_continues_a_chosen_session():
+    data = fresh_dir("claude-resume")
+    forget_claude_records()
+    mine, other = "11111111-1111-1111-1111-111111111111", "33333333-3333-4333-8333-333333333333"
+    for session_id, folder in ((mine, "-Users-me-code-optimus"), (other, "-Users-me-code")):  # Claude Code's sessions
+        (data / "claude-home" / "projects" / folder).mkdir(parents=True, exist_ok=True)
+        (data / "claude-home" / "projects" / folder / f"{session_id}.jsonl").write_text("{}\n")
+    steps = [STARTUP, ("/claude resume\r", 0.5), ("/claude resume nope\r", 0.5),
+             ("/claude resume 22222222-2222-2222-2222-222222222222\r", 0.5), (f"/claude resume {mine}\r", 0.5),
+             ("/claude hello there\r", 1.5), ("/claude on\r", 0.5), (f"/claude resume {other.upper()}\r", 1),
+             ("next one\r", 1.5), BYE]
+    _, out = session(data, steps, "--config", str(no_servers(data)),
+                     env={"CLAUDE_CONFIG_DIR": str(data / "claude-home")})
+    calls, records = claude_records()
+    check("[this chat has no Claude Code conversation yet]" in out and "Not a Claude Code session ID" in out
+          and "Claude Code has no conversation 22222222-2222-2222-2222-222222222222." in out,
+          f"/claude resume alone, a bad ID and an unknown one: {out[:1500]!r}")
+    messages = [(r["pid"], r["session"], r["task"]) for r in records if "task" in r]
+    check([m[1:] for m in messages] == [(mine, "hello there"), (other, "next one")] and messages[0][0] != messages[1][0]
+          and [c[c.index("--resume") + 1] for c in calls] == [mine, other]
+          and any(r.get("ended") and r["pid"] == messages[0][0] for r in records)
+          and "starting it" not in re.findall(r"\[asking Claude Code.*?\]", out)[-1],
+          f"/claude goes on in the chosen conversation; in Claude mode, at once: {messages} {calls}")
+    saved = [json.loads(p.read_text()) for p in (data / "chats").glob("*.json")]
+    check([d.get("claude_session") for d in saved] == [other], f"the chat keeps the last one: {saved}")
 
 
 @test
@@ -1172,7 +1288,7 @@ def a_new_chat_is_saved_with_its_title():
     check(titles(data) == ["what is up"], f"one question, then /bye: {titles(data)}")
     data = fresh_dir("title-claude")
     session(data, [STARTUP, ("/claude fix the bug\r", 2.5), BYE], "--config", str(no_servers(data)))
-    check(titles(data) == ["[I asked Claude Code: fix the bug]"], f"a long /claude answer, rewritten: {titles(data)}")
+    check(titles(data) == ["[I asked Claude Code: fix the bug]"], f"a /claude task: {titles(data)}")
 
 
 @test
@@ -1210,14 +1326,15 @@ def a_failure_before_any_tool_ran_drops_the_turn():
 
 
 @test
-def retry_after_claude_keeps_the_tools_off():
-    # /retry of the local model's rewrite of a long Claude Code answer ran with the tools on: with --yes, a command
-    # it asked for ran. A short answer is Claude's own, so the local model shouldn't try the task instead.
+def retry_after_claude_leaves_it_to_claude():
+    # /retry of a long Claude Code answer had the local model answer it (once with the tools on: with --yes, a
+    # command it asked for ran). Claude's answer is Claude's: the local model shouldn't try the task instead.
     data = fresh_dir("claude-retry")
-    steps = [STARTUP, ("/claude tooly task\r", 3), ("/retry\r", 3), ("/claude short task\r", 2), ("/retry\r", 1.5), BYE]
+    steps = [STARTUP, ("/claude fix the bug\r", 1.5), ("/retry\r", 1), BYE]
     _, out = session(data, steps, "--config", str(mcp_config(data)), "--yes")
-    check(out.count("REWRITE OK") == 2 and "│ should-not-run" not in out and "That answer is Claude Code's own" in out,
-          f"the tools stay off: {out[-900:]}")
+    check("That answer is Claude Code's; /claude TASK asks it again." in out
+          and not [r for r in OLLAMA.requests() if r["msgs"] and r["msgs"][-1][1].startswith("[I asked Claude Code")],
+          f"the local model isn't asked: {out[-600:]}")
 
 
 @test
