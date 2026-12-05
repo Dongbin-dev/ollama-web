@@ -268,7 +268,7 @@ def markdown_streaming_fences_tables_escapes():
     check(re.sub(r"\x1b\[[0-9;]*m", "", o.inline_markdown("**`name` grouping**")) == "name grouping",
           "bold around a code span")
     check("─┼─" in out, "the table is drawn")
-    check("╭── md" in out and re.search(r"\x1b\[J(\x1b\[\d+m)*╰──", out), "code block fences are redrawn as a frame")
+    check("╭── md" in out and re.search(r"\x1b\[J(\x1b\[[\d;]+m)*╰──", out), "code block fences are redrawn as a frame")
     check("\\x1b[2J" in out and f"{ESC}[2J" not in out, "the model's escape codes are printed as text")
     check(o.screen_rows("a" * 80, 80) == 1 and o.screen_rows("a" * 79 + "中", 80) == 2, "wrapping, wide characters")
     plain = lambda s: re.sub(r"\x1b\[[0-9;]*m", "", s)
@@ -1464,6 +1464,7 @@ EMACS_KEYS = r"""
   (with-current-buffer buf
     (execute-kbd-macro [S-right])
     (execute-kbd-macro [S-left])
+    (execute-kbd-macro (kbd "C-c C-o"))
     (ollama-web-keys-mode -1)  ; vterm alone
     (execute-kbd-macro [S-right])))
 (let ((deadline (+ (float-time) 10)))
@@ -1489,8 +1490,86 @@ def emacs_sends_shift_arrows_to_the_chat():
     out = res.stdout + res.stderr
     keys = bytes.fromhex(out.split("KEYS ")[-1].split()[0]) if "KEYS " in out and "KEYS nil" not in out else None
     check(keys and keys.startswith(b"\x1b[1;2C\x1b[1;2D"), f"Shift+→ / Shift+← reach the chat with Shift: {keys!r} {out[-400:]}")
-    check(keys and keys[len(b"\x1b[1;2C\x1b[1;2D"):] in (b"\x1b[C", b"\x1bOC"),
+    check(keys and keys[12:13] == b"\x0f", f"C-c C-o reaches it as Ctrl-O: {keys!r}")
+    check(keys and keys[len(b"\x1b[1;2C\x1b[1;2D\x0f"):] in (b"\x1b[C", b"\x1bOC"),
           f"(vterm alone sends a plain arrow, so ollama-web-keys-mode is needed): {keys!r}")
+
+
+@test
+def thinking_shows_as_a_line_and_ctrl_o_shows_it():
+    import base64
+    data = fresh_dir("thinking-line")
+    thought = "Let me THINK about it.\nSecond LINE of thought."
+    _, out = session(data, [STARTUP, ("\x0f", 0.5), ("thinkme\r", 2.5), ("\x0f", 0.8), BYE],
+                     "--config", str(no_servers(data)))
+    answer_at = out.find("THOUGHT ANSWER")
+    check("[no thinking in the last answer]" in out, f"Ctrl-O before any thinking says so: {out[:600]}")
+    check(answer_at > 0 and "▸ thinking 1s" in out[:answer_at] and "THINK about" not in out[:answer_at],
+          f"a live line while it thinks, not the thinking itself: {out[:answer_at + 20]!r}")
+    check(re.search(r"▸ thought for 1s \(Ctrl-O shows it\)\n+THOUGHT ANSWER", out),
+          f"then one line for it, before the answer: {out[answer_at - 200:answer_at + 20]!r}")
+    check("▾ thought for 1s\n" + thought in re.sub(r"\n+", "\n", out[answer_at:]), f"Ctrl-O shows it: {out[answer_at:]!r}")
+    saved = json.loads(next((data / "chats").glob("*.json")).read_text())
+    check(saved["messages"][-1].get("thinking") == thought, "the chat keeps it")
+
+    data = fresh_dir("thinking-emacs")
+    _, out = session(data, [STARTUP, ("thinkme\r", 2.5), BYE], "--config", str(no_servers(data)),
+                     env={"INSIDE_EMACS": "30.1,vterm"})
+    request = f"\x1b]51;Eollama-web-thought {base64.b64encode(thought.encode()).decode()}\x1b\\"
+    check(request + "▸ thought for 1s (click to show)" in out, f"in Emacs, the line hands Emacs the thinking: {out[-500:]!r}")
+
+
+EMACS_THOUGHTS = r"""
+(add-to-list 'load-path (car (file-expand-wildcards (expand-file-name "~/.emacs.d/elpa/vterm-*"))))
+(add-to-list 'load-path (expand-file-name "emacs" project))
+(require 'ollama-web)
+(setq ollama-web-command (format "%s %s" python (expand-file-name "thoughts.py" dir)))
+(let ((buf (ollama-web)) (deadline (+ (float-time) 10)))
+  (while (and (< (float-time) deadline)
+              (not (string-match-p "DONE" (with-current-buffer buf (buffer-string)))))
+    (accept-process-output nil 0.1))
+  (with-current-buffer buf
+    (set-window-buffer (selected-window) buf)
+    (let* ((win (selected-window))
+          (line (lambda (n) (save-excursion (goto-char (point-min))
+                                            (search-forward (format "thought for %ds" n)) (point))))
+          (click (lambda (pos) (ollama-web-click (list 'mouse-1 (list win pos '(0 . 0) 0))))))
+      (princ (format "KEPT %S\n" ollama-web--thoughts))
+      (princ (format "AT %S %S %S\n" (ollama-web--thought-at (funcall line 2))
+                     (ollama-web--thought-at (funcall line 3)) (ollama-web--thought-at (point-min))))
+      (funcall click (funcall line 2))
+      (princ (format "SHOWN %S %S\n" (with-current-buffer "*ollama-web thinking*" (buffer-substring-no-properties 1 (point-max)))
+                     (with-current-buffer "*ollama-web thinking*" (get-text-property 1 'face))))
+      (princ (format "SELECTED %S\n" (buffer-name (window-buffer (selected-window)))))
+      (select-window win)
+      (funcall click (point-min))
+      (princ (format "ELSEWHERE %S\n" (buffer-name (window-buffer (selected-window))))))))
+"""
+
+
+@test
+def emacs_click_shows_a_thought():
+    import base64
+    emacs = shutil.which("emacs") or "/Applications/Emacs.app/Contents/MacOS/Emacs"
+    if not os.access(emacs, os.X_OK) or not list(Path("~/.emacs.d/elpa").expanduser().glob("vterm-*")):
+        print("      (skipped: needs Emacs with the vterm package)")
+        return
+    d = fresh_dir("emacs-thoughts")
+    marks = "".join(f"\\x1b]51;Eollama-web-thought {base64.b64encode(text.encode()).decode()}\\x1b\\\\"
+                    f"▸ thought for {n}s (click to show)\\n{after}\\n"
+                    for text, n, after in (("FIRST thought\nof two lines", 2, "an answer"), ("SECOND thought", 3, "DONE")))
+    (d / "thoughts.py").write_text(f"import sys, time\nsys.stdout.write('hello\\n{marks}')\nsys.stdout.flush()\n"
+                                   "time.sleep(20)\n")
+    setup = f"(setq project {str(PROJECT)!r} dir {str(d)!r} python {PYTHON!r})".replace("'", '"')
+    res = subprocess.run([emacs, "-Q", "--batch", "--eval", setup, "--eval", f"(progn {EMACS_THOUGHTS})"],
+                         capture_output=True, text=True, timeout=60, env={**os.environ, "INSIDE_EMACS": ""})
+    out = res.stdout + res.stderr
+    check('KEPT ("SECOND thought" "FIRST thought\nof two lines")' in out,
+          f"the chat's buffer keeps what the chat hands it, newest first: {out[-600:]}")
+    check('AT "FIRST thought\nof two lines" "SECOND thought" nil' in out, f"each line finds its own: {out[-600:]}")
+    check('SHOWN "FIRST thought\nof two lines" shadow' in out, f"a click shows it, in grey: {out[-600:]}")
+    check('SELECTED "*ollama-web thinking*"' in out, f"it gets the cursor, so q closes it: {out[-600:]}")
+    check('ELSEWHERE "*ollama-web*"' in out, f"a click elsewhere is a plain click: {out[-600:]}")
 
 
 @test
@@ -1905,7 +1984,7 @@ def ask_helper_answers_when_its_context_fills():
         hub=types.SimpleNamespace(tools=[], read_only={}, outside_reads=set()),
         cfg=o.ModelConfig("fake", [], False, True, "30m", 65536), loaded_context=None, markdown=False,
         auto_think=False, opts=types.SimpleNamespace(verbose=False), _system=lambda: "S",
-        _wait_for_warm_up=lambda: None)
+        _wait_for_warm_up=lambda: None, _thought=lambda text, seconds: None)
     import contextlib, io
     real, o.answer = o.answer, fake_answer
     try:

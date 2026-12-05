@@ -50,7 +50,7 @@ QUIET = 0.005  # loudest 50 ms of a recording below this RMS (about -46 dBFS): n
 VOICE_KEYS = (b"\x1b[15~", b"\x1bv")
 ENTER = (b"\r", b"\n")
 START_TIMEOUT = 15  # seconds for the app to start recording (macOS's question about the microphone excepted)
-DIM, RESET = "\033[2m", "\033[0m"
+DIM, RESET = "\033[38;5;245m", "\033[0m"  # grey: Emacs vterm has no faint style
 DENIED = ('macOS hasn\'t let "ollama-web Mic" use the microphone: turn it on in System Settings > Privacy & '
           'Security > Microphone, then try again')
 

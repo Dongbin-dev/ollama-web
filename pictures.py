@@ -183,11 +183,16 @@ def download(url):
     raise ValueError(f"{url} is {kind}, not a picture this can show ({', '.join(sorted(TYPES))})")
 
 
+def in_emacs_vterm():
+    """Whether the chat runs in an Emacs vterm, which runs the commands emacs/ollama-web.el lets it."""
+    return "vterm" in os.environ.get("INSIDE_EMACS", "") and sys.stdout.isatty()
+
+
 def emacs_request(path):
     """The escape sequence that asks Emacs to show the picture at path beside the chat, when the chat runs in an
     Emacs vterm; else "". vterm runs the command (if vterm-eval-cmds allows it: emacs/ollama-web.el adds it) when
     it next redraws the screen, so print it with some text."""
-    if "vterm" not in os.environ.get("INSIDE_EMACS", "") or not sys.stdout.isatty():
+    if not in_emacs_vterm():
         return ""
     quoted = '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
     return f"\x1b]51;E{EMACS_COMMAND} {quoted}\x1b\\"

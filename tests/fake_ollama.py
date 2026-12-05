@@ -8,6 +8,7 @@ Replies depend on the last user message:
   tool-then-boom     a command, then a failure   bigtool        a command with ~7,000 characters of output
   md                 a Markdown reply            CODE...        a reply with two code blocks
   slow               waits 3 s first             Summarize...   a summary (/compact)
+  thinkme            thinks for 1.2 s ("Let me THINK about it. ... Second LINE of thought."), then answers
   flaky              works, then fails the next time (for /retry)
   badimage           read_image pic.png, then fails like Ollama on an image it can't decode
   editme, editslow   write_file made.txt, after the "say why" step; editslow's done-check takes 6 s
@@ -173,6 +174,11 @@ class H(BaseHTTPRequestHandler):
                      "bigtool3": {"name": "run_command", "arguments": {"command": "python3 -c 'print(\"z\" * 7000)'", "cwd": "."}},
                      "bigtool4": {"name": "run_command", "arguments": {"command": "python3 -c 'print(\"a\" * 7000)'", "cwd": "."}}}
             line({"message": {"role": "assistant", "content": "", "tool_calls": [{"function": calls[last]}]}}); return done(10)
+        if last == "thinkme":  # thinks for a while (in two pieces), then answers
+            line({"message": {"role": "assistant", "content": "", "thinking": "Let me THINK about it.\n"}})
+            time.sleep(1.2)
+            line({"message": {"role": "assistant", "content": "", "thinking": "Second LINE of thought."}})
+            line({"message": {"role": "assistant", "content": "THOUGHT ANSWER"}}); return done()
         if last == "slow":
             time.sleep(3)
         if last.startswith("CODE"):

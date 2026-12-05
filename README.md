@@ -113,6 +113,11 @@ isn't installed, startup says so and lists the installed ones.
   "why", math, design), and in long tool chains only at the steps that decide most (~2,500 tokens, a few
   minutes in a long chat, each time). `/retry` answers your last message again; `/retry think` does it with
   the most thinking.
+- The thinking itself isn't shown: a grey `▸ thinking 5s` line while the model thinks becomes
+  `▸ thought for 12s` before its answer or tool call. **Ctrl-O** at the prompt shows the last answer's
+  thinking, in grey. In Emacs a click on a `▸ thought for` line shows that step's thinking in a window beside
+  the chat (`q` closes it), and `C-c C-o` is the Ctrl-O (Emacs often has C-o for something else). Saved chats
+  keep the thinking. Notes (tool calls, `[reading... 5s]`) are grey too: Emacs vterm can't show dim text.
 - Before its first file change for a message the model must say what is wrong, with file:line, and every 25
   tool calls what it now knows (with `auto`, it thinks for both). In a replay of a real debugging chat, that
   is what turned a wrong fix into the right one. When it stops calling tools after changing files, it is

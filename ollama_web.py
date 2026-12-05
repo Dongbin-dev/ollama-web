@@ -100,7 +100,8 @@ TOOL_TIMEOUT = 660  # covers run_command's 600s maximum
 MODEL_TIMEOUT = 3600
 MAX_TOOL_RESULT_CHARS = 20000  # ~5k tokens, about 40s of reading for a 27B model on an M4 Pro
 MAX_LIVE_LINES = 200  # of a running command's output shown live
-DIM, RESET, GREEN, RED = "\033[2m", "\033[0m", "\033[32m", "\033[31m"
+# DIM is grey, not the terminal's faint style: Emacs vterm has no faint, so notes looked like the answer.
+DIM, RESET, GREEN, RED = "\033[38;5;245m", "\033[0m", "\033[32m", "\033[31m"
 # The SDK only passes a few safe variables (HOME, PATH, ...) to stdio servers; servers
 # still need these to reach the internet on proxied or corporate networks.
 PASSTHROUGH_ENV = (
@@ -658,7 +659,7 @@ FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})")  # a code block's opening line, 
 
 
 LINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
-NO_DIM = "\033[22m"
+NO_DIM = DEFAULT_FG
 
 
 def inline_markdown(text, links=None):
@@ -882,10 +883,11 @@ class MarkdownPrinter:
 
 
 class Waiting:
-    """A dim "[reading... 5s]" line while the model reads its prompt, so a long silence doesn't look like a hang."""
+    """A grey "[reading... 5s]" line while the model reads its prompt, so a long silence doesn't look like a hang."""
 
-    def __init__(self, enabled, label="reading"):
-        self.enabled, self.label, self.shown = enabled, label, False
+    def __init__(self, enabled, label="reading", delay=1.5, line=None):
+        self.enabled, self.delay, self.shown = enabled, delay, False
+        self.line = line or (lambda seconds: f"[{label}... {seconds:.0f}s]")
         self._stop, self._thread = threading.Event(), None
 
     def __enter__(self):
@@ -896,8 +898,8 @@ class Waiting:
 
     def _run(self):
         start = time.monotonic()
-        while not self._stop.wait(0.5 if self.shown else 1.5):  # appears only if the wait is noticeable
-            sys.stdout.write(f"\r{DIM}[{self.label}... {time.monotonic() - start:.0f}s]{RESET}\033[K")
+        while not self._stop.wait(0.5 if self.shown else self.delay):  # by default only if the wait is noticeable
+            sys.stdout.write(f"\r{DIM}{self.line(time.monotonic() - start)}{RESET}\033[K")
             sys.stdout.flush()
             self.shown = True
 
@@ -912,6 +914,46 @@ class Waiting:
 
     def __exit__(self, *exc):
         self.stop()
+
+
+class Thinking:
+    """One step's thinking, shown as a grey line instead of its text: "▸ thinking 5s" while the model thinks,
+    then "▸ thought for 12s (Ctrl-O shows it)". The text goes to on_thought(text, seconds), for Ctrl-O. In an
+    Emacs vterm the line also hands the text to Emacs (emacs/ollama-web.el), where a click on the line shows it."""
+
+    def __init__(self, live, prefix="", on_thought=None):
+        self.live, self.prefix, self.on_thought = live, prefix + " " if prefix else "", on_thought
+        self.text, self.start, self.ticker = "", None, None
+
+    def feed(self, text):
+        if self.start is None:
+            self.start = time.monotonic()
+            self.ticker = Waiting(self.live, delay=0, line=lambda seconds: f"{self.prefix}▸ thinking {seconds:.0f}s")
+            self.ticker.__enter__()
+        self.text += text
+
+    def end(self):
+        """The thinking is over (the answer or a tool call starts): its line takes the place of the live one."""
+        ticker, self.ticker = self.ticker, None
+        if not ticker:
+            return
+        ticker.stop()
+        if not self.text.strip():
+            return
+        seconds = max(1, round(time.monotonic() - self.start))
+        emacs = pictures.in_emacs_vterm()
+        hint = " (click to show)" if emacs else " (Ctrl-O shows it)" if self.live else ""
+        request = f"\x1b]51;Eollama-web-thought {base64.b64encode(self.text.encode()).decode()}\x1b\\" if emacs else ""
+        sys.stdout.write(f"{request}{DIM}{self.prefix}▸ thought for {seconds}s{hint}{RESET}\n")
+        if self.on_thought:
+            self.on_thought(self.text, seconds)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.ticker:  # stopped while thinking (Ctrl-C, an error)
+            self.ticker.stop()
 
 
 TOOL_LOOP_STOP = 0.92  # share of the context after which a tool loop stops before asking the model again
@@ -1132,7 +1174,8 @@ def run_update_plan(chat, args):
 
 
 def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tools_off=False, think_first=False,
-           think_at_checks=False, local_tools=None, prefix="", max_tools=None, stop_at=None, on_text=None):
+           think_at_checks=False, local_tools=None, prefix="", max_tools=None, stop_at=None, on_text=None,
+           on_thought=None):
     """Run model turns until it stops calling tools; prints output as it streams.
 
     local_tools: ollama-web's own tools (name -> function(args) -> text, or (text, base64 images)), run instead
@@ -1141,6 +1184,7 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     the model should only use the text it has); after two tries the answer ends.
     prefix: printed before every tool-call line (e.g. the helper's steps, dim and indented).
     on_text: called with the answer's text as it streams in (e.g. to read it aloud), and "\n" after each step.
+    on_thought: called with each step's thinking and its seconds; only a line shows it (Thinking).
     max_tools: at most this many tool calls. A call past it gets "tools are off" back (the tool list stays
     unchanged, so the cache stays) and the answer ends at once with "stopped_for_tools", so the caller can ask
     for the answer: a model that wants more tools rarely writes one by itself (a helper asked twice more).
@@ -1158,12 +1202,12 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     """
     refused, used, explained, changed, done_checked, think_now = 0, 0, False, False, False, think_first
     while True:
-        content, thinking, tool_calls, in_think, stats = "", "", [], False, {}
+        content, thinking, tool_calls, stats = "", "", [], {}
         printer = MarkdownPrinter(markdown)
         step = dataclasses.replace(cfg, think=True) if think_now and not cfg.think else cfg
         think_now = False
         sent = [hash(json.dumps(m, sort_keys=True)) for m in messages]
-        with Waiting(markdown) as waiting:
+        with Waiting(markdown) as waiting, Thinking(markdown, prefix, on_thought) as thought:
             for chunk in chat_stream(step, messages):
                 if "error" in chunk:
                     raise OllamaError(chunk["error"])
@@ -1173,28 +1217,23 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
                 if msg.get("thinking") or msg.get("content") or msg.get("tool_calls"):
                     waiting.stop()
                 if msg.get("thinking"):
-                    if not in_think:
-                        sys.stdout.write(DIM)
-                        in_think = True
                     thinking += msg["thinking"]
-                    sys.stdout.write(visible(msg["thinking"], keep="\t\n"))
+                    thought.feed(msg["thinking"])
+                if msg.get("content") or msg.get("tool_calls"):
+                    thought.end()
                 if msg.get("content"):
-                    if in_think:
-                        sys.stdout.write(RESET + "\n")
-                        in_think = False
                     content += msg["content"]
                     printer.write(msg["content"])
                     if on_text:
                         on_text(msg["content"])
                 tool_calls += msg.get("tool_calls") or []
                 sys.stdout.flush()
+            thought.end()
         if not stats:  # a complete answer ends with a "done" message
             raise OllamaError("Ollama stopped mid-answer (the connection closed early)")
         printer.finish()
         if on_text and content:
             on_text("\n")  # the step's last line is whole
-        if in_think:
-            sys.stdout.write(RESET + "\n")
         if content and not content.endswith("\n") and (tool_calls or verbose):
             print()
         if verbose:
@@ -1737,6 +1776,7 @@ class Chat:
         self.heard = False  # the last /voice (or F5) heard words
         self._warming, self._notes = [], []
         self._warm_lock, self._warm_at, self._warm_soon = threading.Lock(), 0, False  # see _warm_up_soon
+        self.thoughts = []  # the last answer's thinking: (text, seconds) a step, for Ctrl-O
         self._configure(opts.model, capabilities, THINK_LEVELS[opts.think])
 
     def _system(self):
@@ -1795,6 +1835,17 @@ class Chat:
         self.auto_think = level == "auto"
         self.cfg.think = False if self.auto_think else self._level(THINK_LEVELS[level], self.cfg.name)
 
+    def _thought(self, text, seconds):
+        self.thoughts.append((text, seconds))
+
+    def show_thoughts(self):
+        """Ctrl-O at the prompt: the last answer's thinking, in grey."""
+        if not self.thoughts:
+            print(f"{DIM}[no thinking in the last answer]{RESET}")
+        for text, seconds in self.thoughts:
+            text = visible(text.strip(), keep="\t\n")
+            print(f"{DIM}▾ thought for {seconds}s\n{text}{RESET}")
+
     def step_think(self, step):
         """Shift+→ (step 1) or Shift+← (-1) at the prompt: think more or less, for this chat."""
         if not self._can("thinking"):
@@ -1828,7 +1879,7 @@ class Chat:
         print(f"{DIM}[helper: {cut_middle(task, 60)}]{RESET}")
         stats = answer(self.hub, cfg, messages, self.opts.verbose, self.markdown, context_limit,
                       think_first=self.auto_think, think_at_checks=self.auto_think,
-                      prefix="  helper ›", max_tools=HELPER_MAX_TOOLS)
+                      prefix="  helper ›", max_tools=HELPER_MAX_TOOLS, on_thought=self._thought)
         n = stats.get("tool_calls", 0)
         why = ("your context is full" if stats.get("stopped_for_context") else
                "you have used all your tool calls" if stats.get("stopped_for_tools") else None)
@@ -1836,7 +1887,7 @@ class Chat:
             print(f"{DIM}  helper ›[asked to answer from what it read]{RESET}")
             messages.append({"role": "user", "content": HELPER_WRAP_UP.format(why=why)})
             stats = answer(self.hub, cfg, messages, self.opts.verbose, self.markdown, context_limit, tools_off=True,
-                          prefix="  helper ›")
+                          prefix="  helper ›", on_thought=self._thought)
         text = cut_middle(stats.get("answer", "").strip() or "(it stopped without an answer)", HELPER_ANSWER_CHARS)
         print(f"{DIM}[helper read {n} tool{'s' if n != 1 else ''}, {stats.get('estimated_tokens', 0)} tokens]{RESET}")
         return f"Helper's answer (after {n} tool calls):\n{text}"
@@ -1903,6 +1954,7 @@ class Chat:
         """
         turn_start = len(self.messages)
         self.messages.append(message)
+        self.thoughts = []
         hard = self.auto_think and looks_hard(message["content"])
         if hard:
             print(f"{DIM}[thinking on for this one]{RESET}")
@@ -1911,7 +1963,7 @@ class Chat:
             stats = answer(self.hub, self.cfg, self.messages, self.opts.verbose, self.markdown,
                            self.loaded_context or self.cfg.num_ctx, tools_off, think_first=hard,
                            think_at_checks=self.auto_think, local_tools=self.local_tools,
-                           stop_at=self.opts.compact_at, on_text=self.speaker.feed)
+                           stop_at=self.opts.compact_at, on_text=self.speaker.feed, on_thought=self._thought)
         except BaseException as e:
             turn = range(turn_start, len(self.messages))
             check = next((i for i in turn if self.messages[i] == {"role": "user", "content": DONE_CHECK}), None)
@@ -2383,6 +2435,8 @@ class Chat:
                   f"finish, like /voice.{RESET}")
             print(f"{DIM}  Shift+→ / Shift+← at the prompt: more or less thinking, for this chat (now "
                   f"{self.think_label()}).{RESET}")
+            print(f"{DIM}  Ctrl-O at the prompt shows the last answer's thinking (in Emacs: C-c C-o, or click a "
+                  f"\"▸ thought for\" line).{RESET}")
         elif cmd == "/clear":
             # A new system prompt, so notes added with /remember apply from now on.
             self.messages = [{"role": "system", "content": self._system()}]
@@ -2547,11 +2601,17 @@ class VoiceKey:
         self.document = document
 
 
-def prompt_keys(on_think=None):
+def prompt_keys(on_think=None, on_thoughts=None):
     """Option+Enter (sent as Esc, Enter) adds a line to the message instead of sending it. F5 (the key with the
     microphone on a Mac keyboard) or Option+V (Esc, v) records the message (/voice): the prompt ends with a VoiceKey,
-    and starts again with the words heard. Shift+→ / Shift+← call on_think(1) / on_think(-1) (Chat.step_think)."""
+    and starts again with the words heard. Shift+→ / Shift+← call on_think(1) / on_think(-1) (Chat.step_think),
+    Ctrl-O on_thoughts() (Chat.show_thoughts)."""
     keys = KeyBindings()
+
+    if on_thoughts:
+        @keys.add("c-o")
+        def _(event):
+            run_in_terminal(on_thoughts)
 
     if on_think:
         @keys.add("s-right")
@@ -2606,7 +2666,7 @@ def chat(hub, opts, capabilities, resume=None):
         session.history = PrivateFileHistory(HISTORY_FILE)
         session.history.private = session.private
         # Line editing, ↑ for earlier messages, and bracketed paste: a pasted log stays one message.
-        read = PromptSession(history=session.history, key_bindings=prompt_keys(session.step_think),
+        read = PromptSession(history=session.history, key_bindings=prompt_keys(session.step_think, session.show_thoughts),
                              prompt_continuation="... ").prompt
 
     ruled = True  # nothing to set apart before the first prompt

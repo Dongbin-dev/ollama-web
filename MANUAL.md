@@ -52,6 +52,9 @@ To get a new version after a change, quit with `/bye` and open it again. The fir
 - **Ctrl-C** clears the line, or stops an answer (in Emacs vterm: `C-c C-c`).
 - **Shift+→ / Shift+←** give the model more or less thinking for this chat: off, auto, low, medium, xhigh.
   It starts at xhigh, the most careful and the slowest; `/think LEVEL` changes where later chats start.
+- The model's thinking shows as one grey line, `▸ thought for 12s`. **Ctrl-O** shows the last answer's
+  thinking. In Emacs, **click** the line to read that thinking beside the chat (`q` closes it), or press
+  `C-c C-o`.
 
 ## Ask by voice
 

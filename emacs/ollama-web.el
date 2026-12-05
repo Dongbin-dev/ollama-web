@@ -11,6 +11,11 @@
 ;; In the chat, Shift+right / Shift+left give the model more or less thinking for that chat
 ;; (`ollama-web-keys-mode' sends them with the Shift, which vterm alone drops).
 ;;
+;; The chat hides the model's thinking behind a grey "▸ thought for 12s" line: click the line to
+;; read that thinking in a window beside the chat (q closes it).  C-c C-o shows the last answer's
+;; thinking in the chat itself (its Ctrl-O; C-o is often taken in Emacs).  The chat hands Emacs
+;; each thinking with its line, through `ollama-web-thought'.
+;;
 ;; Pictures the model shows (a diagram it draws, a picture from the web) open in a window beside the
 ;; chat, or in Preview when Emacs runs in a terminal: the chat asks vterm for `ollama-web-show-picture'
 ;; with an escape sequence (`vterm-eval-cmds').
@@ -52,16 +57,79 @@
   (interactive)
   (vterm-send-key "<left>" t))
 
+(defconst ollama-web--thought-line "▸ thought for [0-9]+s"
+  "How the chat marks a step's thinking, which it doesn't show.")
+
+(defconst ollama-web--thoughts-kept 1000
+  "How many thinkings a chat's buffer keeps.")
+
+(defvar-local ollama-web--thoughts nil
+  "The chat's thinking, newest first: one string for each \"▸ thought for\" line.")
+
+(defun ollama-web-thought (encoded)
+  "Keep the thinking of the chat's next \"▸ thought for\" line, ENCODED in base64.
+The chat asks vterm for this, in the chat's buffer.  It only keeps text."
+  (let ((text (ignore-errors (decode-coding-string (base64-decode-string encoded) 'utf-8))))
+    (when text
+      (push text ollama-web--thoughts)
+      (when (> (length ollama-web--thoughts) ollama-web--thoughts-kept)
+        (setcdr (nthcdr (1- ollama-web--thoughts-kept) ollama-web--thoughts) nil)))))
+
+(defun ollama-web--thought-at (pos)
+  "The thinking of the \"▸ thought for\" line at POS, or nil.
+The lines and `ollama-web--thoughts' are in the same order, so the line's
+thinking is as far from the newest as the line is from the last such line."
+  (save-excursion
+    (goto-char pos)
+    (when (string-match-p ollama-web--thought-line
+                          (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
+      (nth (how-many ollama-web--thought-line (line-end-position) (point-max)) ollama-web--thoughts))))
+
+(defun ollama-web--show-thought (text)
+  "Show TEXT, a step's thinking, in grey in a window beside the chat."
+  (let ((buf (get-buffer-create "*ollama-web thinking*")))
+    (with-current-buffer buf
+      (special-mode)  ; q closes it
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (propertize (string-trim text) 'face 'shadow)))
+      (visual-line-mode 1)
+      (goto-char (point-min)))
+    (pop-to-buffer buf '((display-buffer-reuse-window display-buffer-pop-up-window)
+                         (inhibit-same-window . t)))))
+
+(defun ollama-web-click (event)
+  "Show the thinking of the \"▸ thought for\" line clicked on.
+Elsewhere a click does what it does in vterm."
+  (interactive "e")
+  (let* ((posn (event-end event))
+         (pos (posn-point posn))
+         (text (and (integer-or-marker-p pos)
+                    (with-current-buffer (window-buffer (posn-window posn))
+                      (ollama-web--thought-at pos)))))
+    (if text
+        (ollama-web--show-thought text)
+      (vterm-mouse-set-point event))))
+
+(defun ollama-web-show-thinking ()
+  "Show the last answer's thinking in the chat (Ctrl-O at its prompt)."
+  (interactive)
+  (vterm-send-key "o" nil nil t))
+
 (defvar ollama-web-keys-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map [S-right] #'ollama-web-think-more)
     (define-key map [S-left] #'ollama-web-think-less)
+    (define-key map [mouse-1] #'ollama-web-click)
+    (define-key map (kbd "C-c C-o") #'ollama-web-show-thinking)
     map)
   "Keys of the chat's buffer.")
 
 (define-minor-mode ollama-web-keys-mode
-  "Send Shift+right and Shift+left to the chat with their Shift.
-Without it vterm sends them as plain arrows, which only move the cursor."
+  "Keys for the chat.
+Shift+right and Shift+left go with their Shift (vterm alone sends plain
+arrows, which only move the cursor).  A click on a \"▸ thought for\" line
+shows that thinking; C-c C-o shows the last answer's thinking in the chat."
   :keymap ollama-web-keys-mode-map)
 
 (defun ollama-web--buffer ()
@@ -166,6 +234,7 @@ can, so only image files in `ollama-web-pictures-directory' are shown."
                               (inhibit-same-window . t))))))))
 
 (add-to-list 'vterm-eval-cmds '("ollama-web-show-picture" ollama-web-show-picture))
+(add-to-list 'vterm-eval-cmds '("ollama-web-thought" ollama-web-thought))
 
 (provide 'ollama-web)
 ;;; ollama-web.el ends here
