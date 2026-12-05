@@ -2115,7 +2115,16 @@ def voice_text_for_speaking_and_prompt():
     pieces = [p for ch in stream for p in reader.feed(ch)] + reader.finish()
     check(pieces == ["Hello there.", "How are you?", "a. b, c.", "item one.", "item two.", "Second step.", "你好。",
                      "再见"], f"read a sentence at a time, without code; table rows and list numbers whole: {pieces}")
-    check(voice.chinese_voice(voices) == "Eddy (Chinese (China mainland))", "a mainland Chinese voice first")
+    check(voice.chinese_voice(voices) == "Meijia", f"a native voice before a novelty one: {voice.chinese_voice(voices)}")
+    voices += ("Tingting            zh_CN    # 你好！我叫婷婷。\n"
+               "Sinji               zh_HK    # 你好！我叫善怡。\n")
+    check(voice.chinese_voice(voices) == "Tingting", "mainland first")
+    check(voice.chinese_voice(voices + "Tingting (Enhanced) zh_CN    # 你好！我叫婷婷。\n") == "Tingting (Enhanced)",
+          "a downloaded better one first")
+    speaker = voice.Speaker()
+    speaker._voices = voices
+    check(speaker._command(True) == ["say", "-r", "280", "-v", "Tingting"] and speaker._command(False) == ["say"],
+          f"Chinese in its voice at 1.5 times its speed, the rest as it is: {speaker._command(True)}")
     check(voice.chinese_voice(voices.splitlines()[0]) is None, "no Chinese voice")
     check(voice.meter(0.0) == "▯" * 10 and voice.meter(1.0) == "▮" * 10, "the loudness bar")
     typed = Document("fix the bug", cursor_position=7)

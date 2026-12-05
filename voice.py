@@ -409,14 +409,24 @@ def speech_text(markdown):
     return "\n".join(reader.feed(markdown) + reader.finish())
 
 
+# Apple's novelty voices (Eloquence): `say -v '?'` lists them first, but their Chinese sounds foreign and robotic.
+NOVELTY_VOICES = {"Eddy", "Flo", "Grandma", "Grandpa", "Reed", "Rocko", "Sandy", "Shelley"}
+# Words a minute for Chinese: 1.5 times Tingting's own speed (a sentence of 7.4 s takes 4.9 s).
+CHINESE_RATE = 280
+
+
 def chinese_voice(voices):
-    """The first Chinese voice in `say -v '?'` output (mainland, else Taiwan or Hong Kong), or None."""
-    found = {}
+    """The best Chinese voice in `say -v '?'` output, or None: a native one (Tingting, ...) before a novelty one,
+    mainland before Taiwan before Hong Kong (Cantonese), and a downloaded Premium or Enhanced one first."""
+    ranked = []
     for line in voices.splitlines():
         m = re.match(r"(.+?)\s+(zh_CN|zh_TW|zh_HK)\s+#", line)
         if m:
-            found.setdefault(m[2], m[1].strip())
-    return found.get("zh_CN") or found.get("zh_TW") or found.get("zh_HK")
+            name = m[1].strip()
+            quality = 2 if name.endswith("(Premium)") else 1 if name.endswith("(Enhanced)") else 0
+            ranked.append((name.split(" (")[0] in NOVELTY_VOICES, ["zh_CN", "zh_TW", "zh_HK"].index(m[2]),
+                           -quality, len(ranked), name))
+    return min(ranked)[-1] if ranked else None
 
 
 def is_chinese(text):
@@ -514,7 +524,7 @@ class Speaker:
             except (OSError, subprocess.SubprocessError):
                 self._voices = ""
         voice = chinese_voice(self._voices)
-        return ["say", "-v", voice] if voice else ["say"]
+        return ["say", "-r", str(CHINESE_RATE)] + (["-v", voice] if voice else [])
 
 
 if __name__ == "__main__":
