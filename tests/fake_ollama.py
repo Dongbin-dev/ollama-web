@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 LOG = open(sys.argv[2], "a")
 CAPS = {"fake:latest": ["completion", "tools", "thinking", "vision"], "other:7b": ["completion"]}
 INFO = {"fake:latest": {"fake.context_length": 262144}}  # model_info: the context it was trained for
-THINKING = {"fake:latest": {"values": [False, "low", "medium", "xhigh"], "default": "medium"}}  # as qwen3.8 shows
+THINKING = {"fake:latest": {"values": [False, "low", "medium", "high", "xhigh", "max"], "default": "high"}}  # as qwen4
 MD = ("Here is **the plan** with `code`:\n\n## Steps\n- first *step*\n- second\n\n| Name | Count |\n|---|---|\n"
       "| alpha | 1 |\n| beta | 22 |\n\n```python\nx = **literal**\n```\nDone, see [docs](https://example.com/docs).")
 

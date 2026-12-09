@@ -8,7 +8,7 @@ Add "disabled": true to keep a server configured but off, and "inheritEnv": true
 server your full environment instead of the SDK's safe subset. Stdio servers start in the config
 file's directory, so relative paths resolve against it. ${VAR} in args/env/headers expands.
 
-Usage: ollama-web [--model qwen3.8:27b-mlx] [--think auto|off|on|low|medium|xhigh] [--keepalive 30m]
+Usage: ollama-web [--model qwen4:35b-a3b-nvfp4] [--think auto|off|on|low|medium|xhigh] [--keepalive 30m]
                   [--config mcp.json] [--yes | --dangerously-skip-permissions] [--resume [ID]] [--verbose]
                   [prompt]
 """
@@ -76,16 +76,21 @@ CHATS_DIR = DATA_DIR / "chats"  # one JSON file per conversation, for --resume a
 CHAT_ID = re.compile(r"[0-9a-f]{8}[0-9a-f-]{0,28}|\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(-\d+)?")
 NOTES_FILE = HERE / "notes.md"  # the user's notes, read by every new chat (like Claude Code's CLAUDE.md)
 MAX_NOTES_CHARS = 4000
-DEFAULT_MODEL = "qwen3.8:27b-mlx"
-# Ollama defaults to 32k here. qwen3.8 keeps ~64 KB per token of context (16 attention layers x 4 KV heads
-# x 256 x 2 bytes x K+V), so a full 128k chat adds ~8 GB; the MLX runner allocates it as the chat grows, and chats
-# compact at DEFAULT_COMPACT_AT anyway. 128k holds a big paste or many files; /context changes it.
+# The MLX build of Qwen4 35B-A3B: Artificial Analysis's index scores it 25 at xhigh, qwen3.8 27B 20 (2026-12), and
+# on an M4 Pro it reads and writes about twice as fast. It takes 36 GB, so it needs a 48 GB Mac; install.sh
+# suggests qwen3.8:27b-mlx (32 GB) on a smaller one.
+DEFAULT_MODEL = "qwen4:35b-a3b-nvfp4"
+# Ollama defaults to 32k here. qwen4 keeps ~20 KB per token of context (10 full-attention layers x 2 KV heads
+# x 256 x 2 bytes x K+V), so a full 128k chat adds ~2.5 GB (qwen3.8 27B: ~64 KB, ~8 GB); the MLX runner allocates it
+# as the chat grows, and chats compact at DEFAULT_COMPACT_AT anyway. 128k holds a big paste or many files; /context
+# changes it.
 DEFAULT_CONTEXT = 131072
 OLLAMA_HOST = "http://127.0.0.1:11434"
 CONTEXT_WARN = 0.7  # show how full the context is once a conversation fills this share of it
 AUTO_COMPACT = 0.85  # compact automatically past this, leaving room for the next turn's tool results
-# Ollama drops its copy of a chat when memory runs low, and then reads it all again: ~4 minutes at 32k tokens,
-# ~10 at 64k, ~14 at 82k. So the chat is shortened or compacted once it passes this, whatever the context.
+# Ollama drops its copy of a chat when memory runs low, and then reads it all again: for qwen3.8 27B ~4 minutes
+# at 32k tokens, ~10 at 64k, ~14 at 82k (qwen4 read and answered 98k in ~5). So the chat is shortened or compacted
+# once it passes this, whatever the context.
 DEFAULT_COMPACT_AT = 32768
 
 
@@ -96,10 +101,10 @@ def compact_point(compact_at, limit):
 MAX_ATTACH_CHARS = 40000  # ~10k tokens of a PDF named in a message, or of piped input
 CONNECT_TIMEOUT = 60  # first `npx -y` / `uvx` run of a server downloads it
 TOOL_TIMEOUT = 660  # covers run_command's 600s maximum
-# Ollama sends nothing while it reads the prompt: a 74.6k-token chat it hadn't cached took over 10 minutes
-# (~95 tokens/s, slower as the chat grows), so a 128k one can take ~30. Ctrl-C stops a wait any time.
+# Ollama sends nothing while it reads the prompt: a 74.6k-token chat it hadn't cached took qwen3.8 27B over 10
+# minutes (~95 tokens/s, slower as the chat grows), so a 128k one can take ~30. Ctrl-C stops a wait any time.
 MODEL_TIMEOUT = 3600
-MAX_TOOL_RESULT_CHARS = 20000  # ~5k tokens, about 40s of reading for a 27B model on an M4 Pro
+MAX_TOOL_RESULT_CHARS = 20000  # ~5k tokens, about 20s of reading for qwen4 on an M4 Pro (40s for qwen3.8 27B)
 MAX_LIVE_LINES = 200  # of a running command's output shown live
 # DIM is grey, not the terminal's faint style: Emacs vterm has no faint, so notes looked like the answer.
 DIM, RESET, GREEN, RED = "\033[38;5;245m", "\033[0m", "\033[32m", "\033[31m"
@@ -501,12 +506,14 @@ def start_ollama():
 
 
 def think_levels(model):
-    """The thinking levels the model takes (e.g. [False, "low", "medium", "xhigh"]); None if Ollama doesn't list them."""
+    """The thinking levels the model takes (e.g. [False, "low", "medium", "xhigh"]) and its default one (e.g.
+    "medium"), each None if Ollama doesn't say."""
     try:
         with ollama_post("/api/show", {"model": model}, timeout=10) as resp:
-            return (json.load(resp).get("thinking") or {}).get("values")
+            thinking = json.load(resp).get("thinking") or {}
+        return thinking.get("values"), thinking.get("default")
     except (OllamaError, ValueError, AttributeError):
-        return None
+        return None, None
 
 
 def check_model(model):
@@ -522,7 +529,7 @@ def check_model(model):
             names = ", ".join(sorted(m["name"] for m in ollama_get("/api/tags")["models"]))
         except (OllamaError, KeyError, TypeError, ValueError):
             raise e from None  # e.g. Ollama isn't running
-        raise ModelMissing(f"{e}. Installed models: {names}") from None
+        raise ModelMissing(f"{e}. Installed models: {names}. `ollama pull {model}` downloads it") from None
 
 
 def trained_context(model):
@@ -1622,20 +1629,23 @@ what such things usually have.
 are, say what was wrong; if not, keep your answer and show why. Don't change an answer only because they objected.
 - Answer exactly what the user asked, briefly. Don't add advice, options or topics they didn't ask for."""
 
-# The model's thinking levels (`ollama show`): True is its default (medium). low/xhigh add a system line.
+# The model's thinking levels (`ollama show`): True is its default (qwen4's high, qwen3.8's medium). low/xhigh add
+# a system line.
 THINK_LEVELS = {"off": False, "false": False, "on": True, "true": True, "low": "low", "medium": "medium", "xhigh": "xhigh",
-                "auto": "auto"}  # auto: on (medium) at the steps that decide most, see answer() and looks_hard()
+                "auto": "auto"}  # auto: on at the steps that decide most, see answer() and looks_hard()
 
 
 # Shift+←/→ at the prompt step through these, from fastest to most careful (like Claude Code's effort keys).
 THINK_ORDER = ["off", "auto", "low", "medium", "xhigh"]
-# The default when /think hasn't chosen one: Artificial Analysis's index scores qwen3.8 27B 20.1 at xhigh, 17.5 at
-# medium, 15.7 at low and 10.0 without thinking (2026-12). It is the slowest: every step thinks the most.
+# The default when /think hasn't chosen one: Artificial Analysis's index scores qwen4 35B-A3B 25 at xhigh, and
+# qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at low and 10.0 without thinking (2026-12). It is the slowest:
+# every step thinks the most.
 DEFAULT_THINK = "xhigh"
 
 
-def think_label(think):
-    return {False: "off", True: "on (medium)"}.get(think, think)
+def think_label(think, default=None):
+    """default: the model's own level, which True means (e.g. "high")."""
+    return {False: "off", True: f"on ({default})" if default else "on"}.get(think, think)
 
 
 def load_settings():
@@ -1931,7 +1941,7 @@ class Chat:
         if (think or self.auto_think) and not self._can("thinking"):
             print(f"{DIM}[{name} can't think; thinking is off]{RESET}")
             think, self.auto_think = False, False
-        self.levels = think_levels(name) if self._can("thinking") else None
+        self.levels, self.default_level = think_levels(name) if self._can("thinking") else (None, None)
         self.cfg = ModelConfig(name, tools, self._level(think, name), self._can("vision"), self.opts.keepalive,
                                self.opts.context)
 
@@ -1943,7 +1953,7 @@ class Chat:
         return think
 
     def think_label(self):
-        return "auto" if self.auto_think else think_label(self.cfg.think)
+        return "auto" if self.auto_think else think_label(self.cfg.think, self.default_level)
 
     def set_think(self, level):
         """level: a THINK_LEVELS name."""
@@ -2950,7 +2960,7 @@ def chat(hub, opts, capabilities, resume=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", help=f"Ollama model for this session (default: what /model chose last, else "
-                                    f"{DEFAULT_MODEL}, the MLX build for Apple silicon; elsewhere use qwen3.8:27b). "
+                                    f"{DEFAULT_MODEL}, the MLX build for Apple silicon; elsewhere use qwen4:35b-a3b). "
                                     "With --resume, the chat's model")
     ap.add_argument("--resume", nargs="?", const=True, metavar="ID",
                     help="Continue the saved chat with this ID (or the first 8 characters of it), or without one your "

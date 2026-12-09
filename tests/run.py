@@ -843,7 +843,8 @@ def run_command_live_output_cancel_quit_undo():
 def one_shot_errors_and_piped_input():
     data = fresh_dir("oneshot")
     code, out = one_shot(data, "--config", str(no_servers(data)), "--model", "nope", "hi")
-    check(code == 1 and "Installed models: fake:latest, other:7b" in out, "a missing model lists the installed ones")
+    check(code == 1 and "Installed models: fake:latest, other:7b. `ollama pull nope` downloads it" in out,
+          f"a missing model lists the installed ones and how to get it: {out!r}")
     for message, expected in (("boom", "model runner has unexpectedly stopped"), ("reset", "Ollama stopped mid-answer")):
         code, out = one_shot(data, "--config", str(no_servers(data)), message)
         check(code == 1 and expected in out and "Traceback" not in out, f"one-shot error: {message}")
@@ -987,6 +988,10 @@ def thinking_default_keys_and_saved_level():
                      think=None)
     check(think_of("third") == [False] and json.loads((data / "settings.json").read_text()) == {"think": "medium"},
           "--think is for that session only")
+    on = fresh_dir("thinking-on")
+    _, said_on = session(on, [STARTUP, ("/think on\r", 0.6), BYE], "--config", str(no_servers(on)), think=None)
+    check("[thinking on (high), also in later chats]" in said_on and o.think_label(True) == "on",
+          f"on names the model's own default level (high here, as qwen4 shows): {said_on[-400:]}")
 
     with contextlib.redirect_stdout(io.StringIO()) as said:
         levels = [o.Chat._level(types.SimpleNamespace(levels=None), "xhigh", "old:7b"),

@@ -69,7 +69,9 @@ cat error.log | ./ollama-web "why does this fail?"   # piped input is added to t
 ./ollama-web --private         # nothing saved: no chat file, no input history
 ```
 
-The default model is `qwen3.8:27b-mlx`, the MLX build for Apple silicon; elsewhere use `--model qwen3.8:27b`.
+The default model is `qwen4:35b-a3b-nvfp4`, the MLX build for Apple silicon; elsewhere use `--model qwen4:35b-a3b`.
+It takes 36 GB, so it needs a 48 GB Mac (`qwen3.8:27b-mlx` fits 32 GB). Artificial Analysis's index scores it 25,
+qwen3.8 27B 20, and on an M4 Pro it reads and writes about twice as fast.
 `/model` lists installed models and `/model NAME` switches the chat to one, and later chats start with it
 (kept in `~/.ollama_web/settings.json`); `--model NAME` is for one session, and `--resume` continues with the
 chat's model. What a model can't do (tools, thinking, images) is turned off for it. If Ollama isn't running, the Ollama app is opened; if the model
@@ -106,8 +108,8 @@ isn't installed, startup says so and lists the installed ones.
   the microphone. If it hears nothing, check System Settings > Sound > Input; if macOS said no, allow it in
   System Settings > Privacy & Security > Microphone.
 - Thinking is `xhigh` by default: the model thinks the most at every step, the slowest and most careful
-  level (Artificial Analysis's index scores qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at low and 10.0
-  without thinking). **Shift+→ / Shift+←** at the prompt give more or less thinking for that chat (off,
+  level (Artificial Analysis's index scores qwen4 35B-A3B 25 at xhigh, and qwen3.8 27B 20.1 at xhigh, 17.5 at
+  medium, 15.7 at low and 10.0 without thinking). **Shift+→ / Shift+←** at the prompt give more or less thinking for that chat (off,
   auto, low, medium, xhigh); `/think LEVEL` sets it for this chat and later ones (kept in
   `~/.ollama_web/settings.json`), and `--think LEVEL` for one session. A model without a level (e.g. no
   xhigh) uses its default one. `auto` thinks for the first step of a message that looks hard (errors, code,
@@ -164,13 +166,14 @@ isn't installed, startup says so and lists the installed ones.
   `instructions/code/Mayax.md` is for `~/code/Mayax`, after the folder's own file. `/notes` lists the files in use.
 
 The context is 128k tokens (Ollama's own default here is 32k). `/context SIZE` (e.g. `/context 256k`) changes it for the chat (Ollama loads the model again with it) and later ones (kept in
-`~/.ollama_web/settings.json`), `--context TOKENS` for one session; `/context` alone shows it. qwen3.8 needs about
-64 KB of memory per token of context, so a full 128k chat adds ~8 GB; a longer chat also re-reads more
-slowly when it isn't cached (~140 tokens/s at the start, ~85 by 60k tokens: a 75k-token chat takes ~13 minutes
-before the answer starts; ollama-web waits up to an hour for Ollama's first reply). Ollama drops its copy of a chat when memory runs low;
+`~/.ollama_web/settings.json`), `--context TOKENS` for one session; `/context` alone shows it. qwen4 needs about
+20 KB of memory per token of context, so a full 128k chat adds ~2.5 GB (qwen3.8 27B: 64 KB, ~8 GB); a longer chat
+also re-reads more slowly when it isn't cached (qwen3.8 27B: ~140 tokens/s at the start, ~85 by 60k tokens, so a
+75k-token chat takes ~13 minutes before the answer starts; qwen4 read and answered a 98k-token one in ~5 minutes;
+ollama-web waits up to an hour for Ollama's first reply). Ollama drops its copy of a chat when memory runs low;
 when a step then reads the chat again for a minute or more, a dim line says so. That's why a chat is kept under
 32k tokens whatever the context (`--compact-at TOKENS`; 0 = only near the context's end): reading it again then
-takes ~4 minutes, not ~10 at 64k or ~14 at 82k. Once a chat fills 70% of the context (or nears 32k), each answer
+takes qwen3.8 27B ~4 minutes, not ~10 at 64k or ~14 at 82k. Once a chat fills 70% of the context (or nears 32k), each answer
 ends with how full it is. At 85% (or past 32k) ollama-web first cuts the old tool results (long command output, file reads, images) down
 to a short start and end, leaving the questions, answers, decisions and findings word for word; if that
 doesn't free enough room it is compacted automatically, because past 100% Ollama silently drops the oldest
@@ -180,7 +183,7 @@ chat is shortened or compacted and the model goes on by itself (up to 6 times in
 (the full chat stays in `/resume`).
 
 Cutting old tool results re-reads the chat from the first cut result on, ~5 minutes for 40k tokens at
-~100-130 tokens/s; it runs only where compaction would have run, about once per long task.
+qwen3.8 27B's ~100-130 tokens/s; it runs only where compaction would have run, about once per long task.
 
   For a task of 3 or more steps, the model keeps its plan in a built-in `update_plan` tool (`/tools` lists it):
   it calls it at the start and again as a step starts or finishes, sending the whole list each time. The plan
