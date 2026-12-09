@@ -5,7 +5,7 @@ A case file, tests/replays/NAME.json, holds one real failure (see the mayax-care
     {"chat": "2026-11-19_18-43-08", "upto": 161, "think": true, "context": 131072,
      "question": "...", "expect": ["all_selected", "run\\.c:28[34]"], "reject": ["WM_TIMER is the cause"]}
 
-`context` (default ollama-web's 64k) must hold the kept chat: one that doesn't fit isn't replayed, because
+`context` (default ollama-web's 128k) must hold the kept chat: one that doesn't fit isn't replayed, because
 Ollama would drop its start and the replay would test a different chat.
 
 It loads that chat (find_chat), keeps its first `upto` messages, builds the system prompt as a new chat
@@ -17,6 +17,7 @@ tokens, writes the answer to scratch/replays/NAME-TIME.md, and exits non-zero if
 
     .venv/bin/python tests/replay.py mayax-caret
     .venv/bin/python tests/replay.py mayax-caret --think off --host http://127.0.0.1:11434 --chats DIR
+    .venv/bin/python tests/replay.py mayax-caret --model qwen4:35b-a3b-nvfp4  # another model on the same case
     .venv/bin/python tests/replay.py lyons-first-spelling  # the letters the user spelled (l-y-o-n-s), not "Lions"
 
 This uses the real model and takes minutes per run (the 93k-token mayax-caret replay took 21 minutes
@@ -124,12 +125,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("name", help="a case in tests/replays/NAME.json, or a path to one")
     ap.add_argument("--think", choices=["on", "off", "low", "medium", "xhigh"], help="override the case's thinking")
+    ap.add_argument("--model", help="override the case's model (default ollama_web.DEFAULT_MODEL)")
     ap.add_argument("--host", help="Ollama URL (default ollama_web.OLLAMA_HOST)")
     ap.add_argument("--chats", help="a folder of saved chats (default ~/.ollama_web/chats)")
     args = ap.parse_args()
     case_path, case = load_case(args.name)
     if args.think:
         case["think"] = {"on": True, "off": False}.get(args.think, args.think)
+    if args.model:
+        case["model"] = args.model
     sys.exit(run(case, case_path, host=args.host, chats_dir=args.chats))
 
 

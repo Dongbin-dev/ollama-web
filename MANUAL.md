@@ -41,7 +41,7 @@ Optional:
 |---|---|
 | Open the chat | `M-x ollama-web` in Emacs (or go back to it if it's already open) |
 | Continue your last chat | `C-u M-x ollama-web` |
-| Use it in a terminal | `ollama-web` (add `--context 131072 --dangerously-skip-permissions` to match Emacs) |
+| Use it in a terminal | `ollama-web` (add `--dangerously-skip-permissions` to match Emacs) |
 | Quit | `/bye` or Ctrl-D. It prints the chat's ID, for `ollama-web --resume ID` |
 
 To get a new version after a change, quit with `/bye` and open it again. The first start after a change to
@@ -103,7 +103,8 @@ Type `/help` in the chat for this list.
 | `/claude TASK` | hand a task to Claude Code in `~/code` (costs Claude usage); it answers by `claude-rules.md` |
 | `/claude on\|off` | Claude mode: every message goes to Claude Code, in one conversation (one running Claude Code, so only the first message waits for it to start), until `/claude off` |
 | `/claude resume ID` | continue one of your Claude Code sessions (by its session ID); alone, show this chat's |
-| `/model [NAME]` | list models, or switch to one |
+| `/model [NAME]` | list models, or switch to one, for this chat and later ones |
+| `/context [SIZE]` | show the context size, or change it (e.g. `128k`) for this chat and later ones |
 | `/tools` | list the tools the model can use |
 
 ## What the model can do

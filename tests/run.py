@@ -184,15 +184,16 @@ def fake_bin():
     return env
 
 
-def ollama_web_cmd(data, *args, think="auto"):
-    """think: the --think the tests were written for (auto); None for the real default (xhigh or /think's)."""
-    return [PYTHON, "-I", str(HERE / "main_at.py"), OLLAMA.url, str(data), "--model", "fake",
+def ollama_web_cmd(data, *args, think="auto", model="fake"):
+    """think: the --think the tests were written for (auto); None for the real default (xhigh or /think's).
+    model: the --model; None for the real default (/model's or DEFAULT_MODEL)."""
+    return [PYTHON, "-I", str(HERE / "main_at.py"), OLLAMA.url, str(data), *(["--model", model] if model else []),
             *(["--think", think] if think else []), *args]
 
 
-def one_shot(data, *args, stdin=None):
-    res = subprocess.run(ollama_web_cmd(data, *args), input=stdin, capture_output=True, text=True, timeout=120,
-                         env=fake_bin())
+def one_shot(data, *args, stdin=None, model="fake"):
+    res = subprocess.run(ollama_web_cmd(data, *args, model=model), input=stdin, capture_output=True, text=True,
+                         timeout=120, env=fake_bin())
     return res.returncode, re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", res.stdout + res.stderr)
 
 
@@ -848,6 +849,67 @@ def one_shot_errors_and_piped_input():
         check(code == 1 and expected in out and "Traceback" not in out, f"one-shot error: {message}")
     code, out = one_shot(data, "--config", str(no_servers(data)), "why?", stdin="ok\nERROR at foo.py:3\n")
     check(code == 0 and OLLAMA.last_user_message()[1].startswith("why?\n\n[Piped input"), "piped input joins the question")
+
+
+@test
+def model_choice_is_kept_for_later_chats():
+    data = fresh_dir("model-choice")
+    _, out = session(data, [STARTUP, ("/model nope:1b\r", 1), ("/model other:7b\r", 1.5), ("/model\r", 0.6), BYE],
+                     "--config", str(no_servers(data)))
+    check("[switched to other:7b, also for later chats" in out and "* other:7b" in out,
+          f"/model switches the chat: {out[-600:]!r}")
+    check(json.loads((data / "settings.json").read_text()) == {"model": "other:7b"},
+          "/model keeps the model in settings.json, not a missing one it couldn't switch to")
+    code, _ = one_shot(data, "--config", str(no_servers(data)), "first", model=None)
+    check(code == 0 and OLLAMA.requests()[-1]["model"] == "other:7b", "later chats start with it")
+    code, _ = one_shot(data, "--config", str(no_servers(data)), "second")
+    check(code == 0 and OLLAMA.requests()[-1]["model"] == "fake:latest"
+          and json.loads((data / "settings.json").read_text()) == {"model": "other:7b"}, "--model is for that session only")
+    (data / "settings.json").write_text('{"model": "gone:1b", "think": "low"}')
+    code, out = one_shot(data, "--config", str(no_servers(data)), "third", model=None)
+    check(code == 1 and "gone:1b is the model /model chose last: --model NAME starts with another" in out
+          and "Installed models: fake:latest, other:7b" in out, f"a removed model says where it came from: {out!r}")
+
+
+@test
+def context_size_is_kept_for_later_chats():
+    def generates():
+        lines = OLLAMA.log.read_text().splitlines() if OLLAMA.log.exists() else []
+        return [r for r in map(json.loads, lines) if r["path"] == "generate"]
+
+    data = fresh_dir("context-size")
+    start = len(generates())
+    _, out = session(data, [STARTUP, ("/context\r", 0.5), ("/context 1000\r", 0.5), ("/context 512k\r", 0.5),
+                            ("/context 64k\r", 1.5), ("hello\r", 1.5), ("/context\r", 0.5), ("/context 65536\r", 0.5),
+                            BYE],
+                     "--config", str(no_servers(data)))
+    check("[128k context] /context SIZE (e.g. 64k or 262144) changes it" in out, f"/context shows the size: {out[:600]!r}")
+    check("usage: /context SIZE" in out and "fake takes at most 256k tokens." in out,
+          f"too small, or more than the model was trained for: {out!r}")
+    check("[64k context, also for later chats; the model loads again with it" in out and "[64k context]" in out,
+          f"/context 64k changes it: {out[-800:]!r}")
+    check(out.count("the model loads again with it") == 1 and "[64k context, also for later chats]" in out,
+          "the size it already has isn't loaded again")
+    later = generates()[start:]
+    unload = next((i for i, r in enumerate(later) if r["keep_alive"] == 0), None)
+    check(unload is not None and later[unload]["num_ctx"] is None and later[-1]["num_ctx"] == 65536,
+          f"it unloads the model, then the warm-up loads it with the new size: {later}")
+    check(OLLAMA.requests()[-1]["num_ctx"] == 65536, "the chat uses it")
+    check(json.loads((data / "settings.json").read_text()) == {"context": 65536}, "it's kept in settings.json")
+    code, _ = one_shot(data, "--config", str(no_servers(data)), "first")
+    check(code == 0 and OLLAMA.requests()[-1]["num_ctx"] == 65536, "later chats use it")
+    code, _ = one_shot(data, "--config", str(no_servers(data)), "--context", "32768", "second")
+    check(code == 0 and OLLAMA.requests()[-1]["num_ctx"] == 32768
+          and json.loads((data / "settings.json").read_text()) == {"context": 65536}, "--context is for that session only")
+
+    data = fresh_dir("context-size-big-chat")
+    (data / "chats").mkdir()
+    (data / "chats" / "2026-01-01_00-00-00.json").write_text(json.dumps(
+        {"title": "big", "model": "fake", "tokens": 1900, "messages": [{"role": "user", "content": "q"},
+                                                                     {"role": "assistant", "content": "a"}]}))
+    _, out = session(data, [STARTUP, ("/context 2048\r", 0.5), BYE], "--config", str(no_servers(data)), "--resume")
+    check("This chat is ~2k tokens, more than a 2k context holds; /compact or /clear first." in out
+          and not (data / "settings.json").exists(), f"a chat too big for the new size keeps the old one: {out[-400:]!r}")
 
 
 # --- Interactive sessions -------------------------------------------------------------------------

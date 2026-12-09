@@ -78,8 +78,9 @@ NOTES_FILE = HERE / "notes.md"  # the user's notes, read by every new chat (like
 MAX_NOTES_CHARS = 4000
 DEFAULT_MODEL = "qwen3.8:27b-mlx"
 # Ollama defaults to 32k here. qwen3.8 keeps ~64 KB per token of context (16 attention layers x 4 KV heads
-# x 256 x 2 bytes x K+V), so a full 64k chat adds ~4 GB; the MLX runner allocates it as the chat grows.
-DEFAULT_CONTEXT = 65536
+# x 256 x 2 bytes x K+V), so a full 128k chat adds ~8 GB; the MLX runner allocates it as the chat grows, and chats
+# compact at DEFAULT_COMPACT_AT anyway. 128k holds a big paste or many files; /context changes it.
+DEFAULT_CONTEXT = 131072
 OLLAMA_HOST = "http://127.0.0.1:11434"
 CONTEXT_WARN = 0.7  # show how full the context is once a conversation fills this share of it
 AUTO_COMPACT = 0.85  # compact automatically past this, leaving room for the next turn's tool results
@@ -432,6 +433,10 @@ class OllamaError(Exception):
     """An error Ollama returned, or Ollama not being reachable."""
 
 
+class ModelMissing(OllamaError):
+    """The model isn't installed (check_model)."""
+
+
 class OllamaUnreachable(OllamaError):
     pass
 
@@ -517,7 +522,34 @@ def check_model(model):
             names = ", ".join(sorted(m["name"] for m in ollama_get("/api/tags")["models"]))
         except (OllamaError, KeyError, TypeError, ValueError):
             raise e from None  # e.g. Ollama isn't running
-        raise OllamaError(f"{e}. Installed models: {names}") from None
+        raise ModelMissing(f"{e}. Installed models: {names}") from None
+
+
+def trained_context(model):
+    """The longest context the model was trained for (Ollama's model_info), or None if Ollama doesn't say."""
+    try:
+        with ollama_post("/api/show", {"model": model}, timeout=10) as resp:
+            info = json.load(resp).get("model_info") or {}
+    except (OllamaError, ValueError):
+        return None
+    return next((v for k, v in info.items() if k.endswith(".context_length") and isinstance(v, int)), None)
+
+
+def unload_model(model):
+    """Have Ollama unload the model now, so the next request loads it with its options (Ollama doesn't reload a
+    loaded model for another num_ctx)."""
+    with ollama_post("/api/generate", {"model": model, "keep_alive": 0}, timeout=60) as resp:
+        resp.read()
+
+
+def context_size(text):
+    """Tokens from e.g. "131072" or "128k" (k = 1024), or None."""
+    match = re.fullmatch(r"(\d+)(k?)", text.strip().lower())
+    return int(match[1]) * (1024 if match[2] else 1) if match else None
+
+
+def size_label(tokens):
+    return f"{tokens // 1024}k" if tokens % 1024 == 0 else f"{tokens:,}-token"
 
 
 def context_usage(model, stats):
@@ -1607,7 +1639,7 @@ def think_label(think):
 
 
 def load_settings():
-    """What /think chose last (DATA_DIR/settings.json), for the next sessions."""
+    """What /think, /model and /context chose last (DATA_DIR/settings.json), for the next sessions."""
     try:
         settings = json.loads((DATA_DIR / "settings.json").read_text())
     except (OSError, ValueError):
@@ -1640,7 +1672,8 @@ COMMANDS = {  # name -> (arguments, what it does)
     "/speak": ("[on|voice|off]", "read answers aloud: every one, those to what you said (default), or none"),
     "/copy": ("[code [N]]", "copy the last answer, or its last (or Nth) code block"),
     "/undo": ("", "take back the last file change the model made"),
-    "/model": ("[NAME]", "list installed models, or switch this chat to one"),
+    "/model": ("[NAME]", "list installed models, or switch to one; kept for later chats"),
+    "/context": ("[SIZE]", "show the context size, or change it (e.g. 64k, 256k); kept for later chats"),
     "/compact": ("", "summarize the chat to free context (the full chat stays saved)"),
     "/resume": ("[N|ID|WORD]", "list saved chats, search them for WORD, or continue chat N or ID"),
     "/clear": ("", "start a new chat (this one stays saved)"),
@@ -2269,11 +2302,50 @@ class Chat:
             for model in sorted(m["name"] for m in ollama_get("/api/tags")["models"]):
                 current = model in (self.cfg.name, f"{self.cfg.name}:latest")
                 print(f"  {'*' if current else ' '} {model}")
-            print(f"{DIM}/model NAME switches this chat to it.{RESET}")
+            print(f"{DIM}/model NAME switches this chat to it, and later chats start with it.{RESET}")
             return
         think = "auto" if self.auto_think else self.cfg.think
         self._configure(name, check_model(name), think)
-        print(f"{DIM}[switched to {name}; it reads the chat while you type]{RESET}")
+        save_setting("model", name)
+        print(f"{DIM}[switched to {name}, also for later chats; it reads the chat while you type]{RESET}")
+        self.warm_up()
+
+    def set_context(self, arg):
+        """/context: show the context size, or change it for this chat (Ollama loads the model again with it)
+        and later ones."""
+        if not arg:
+            loaded = self.loaded_context
+            note = (f"; Ollama has {self.cfg.name} loaded with {size_label(loaded)}, until it unloads it"
+                    if loaded and loaded != self.cfg.num_ctx else "")
+            print(f"{DIM}[{size_label(self.cfg.num_ctx)} context{note}] /context SIZE (e.g. 64k or 262144) changes "
+                  f"it, also for later chats{RESET}")
+            return
+        size = context_size(arg)
+        if not size or size < 2048:
+            print("usage: /context SIZE, e.g. 64k or 262144 (at least 2048 tokens)")
+            return
+        most = trained_context(self.cfg.name)
+        if most and size > most:
+            print(f"{self.cfg.name} takes at most {size_label(most)} tokens.")
+            return
+        if self.tokens > AUTO_COMPACT * size:
+            print(f"This chat is ~{self.tokens / 1000:.0f}k tokens, more than a {size_label(size)} context holds; "
+                  f"/compact or /clear first.")
+            return
+        save_setting("context", size)
+        if size == self.cfg.num_ctx and self.loaded_context in (None, size):
+            print(f"{DIM}[{size_label(size)} context, also for later chats]{RESET}")
+            return
+        self.opts.context = size
+        self.cfg = dataclasses.replace(self.cfg, num_ctx=size)
+        self._wait_for_warm_up()  # one still running would load the model again with the old size
+        try:
+            unload_model(self.cfg.name)
+        except OllamaError as e:
+            print(f"{DIM}[couldn't unload {self.cfg.name} ({e}); it gets {size_label(size)} once Ollama does]{RESET}")
+        self.loaded_context = None
+        print(f"{DIM}[{size_label(size)} context, also for later chats; the model loads again with it and reads the "
+              f"chat while you type]{RESET}")
         self.warm_up()
 
     def retry(self, arg):
@@ -2599,6 +2671,8 @@ class Chat:
             self.warm_up()  # low/xhigh change the prompt start, so cache the new one while the user types
         elif cmd == "/model":
             self.switch_model(arg)
+        elif cmd == "/context":
+            self.set_context(arg)
         elif cmd == "/compact":
             self.compact()
         elif cmd == "/resume":
@@ -2687,9 +2761,8 @@ def check_context(session, stats):
     used, limit = usage
     if limit != session.cfg.num_ctx and limit != session.loaded_context:
         # Ollama doesn't reload a model for another context size, e.g. after `ollama run` loaded it at 32k.
-        size = lambda n: f"{n // 1024}k" if n >= 1024 else f"{n}-token"
-        print(f"{DIM}[{session.cfg.name} was already loaded with a {size(limit)} context, which this chat uses; "
-              f"it gets {size(session.cfg.num_ctx)} once Ollama unloads the model]{RESET}")
+        print(f"{DIM}[{session.cfg.name} was already loaded with a {size_label(limit)} context, which this chat uses; "
+              f"it gets {size_label(session.cfg.num_ctx)} once Ollama unloads the model (/context SIZE does that)]{RESET}")
     session.loaded_context = limit
     point = compact_point(session.opts.compact_at, limit)
     by_context = point == AUTO_COMPACT * limit  # else --compact-at comes first
@@ -2876,8 +2949,9 @@ def chat(hub, opts, capabilities, resume=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", help=f"Ollama model (default {DEFAULT_MODEL}, the MLX build for Apple silicon; "
-                                    "elsewhere use qwen3.8:27b). With --resume, the chat's model")
+    ap.add_argument("--model", help=f"Ollama model for this session (default: what /model chose last, else "
+                                    f"{DEFAULT_MODEL}, the MLX build for Apple silicon; elsewhere use qwen3.8:27b). "
+                                    "With --resume, the chat's model")
     ap.add_argument("--resume", nargs="?", const=True, metavar="ID",
                     help="Continue the saved chat with this ID (or the first 8 characters of it), or without one your "
                          "most recent chat. /resume in the chat lists them")
@@ -2894,8 +2968,9 @@ def main():
     ap.add_argument("--dangerously-skip-permissions", action="store_true",
                     help="Never ask: every file change and command runs, including rm, sudo and git push, also "
                          "after the model read web pages")
-    ap.add_argument("--context", type=int, default=DEFAULT_CONTEXT,
-                    help=f"Context size in tokens (default {DEFAULT_CONTEXT}); longer chats re-read more slowly")
+    ap.add_argument("--context", type=int,
+                    help=f"Context size in tokens for this session (default: what /context chose last, else "
+                         f"{DEFAULT_CONTEXT}); longer chats re-read more slowly")
     ap.add_argument("--compact-at", type=int, default=DEFAULT_COMPACT_AT, metavar="TOKENS",
                     help=f"Shorten or compact the chat once it passes this many tokens (default {DEFAULT_COMPACT_AT}; "
                          "0 = only when the context is nearly full), so reading it again after Ollama drops its copy "
@@ -2931,7 +3006,13 @@ def main():
             resume = latest[0] if latest else None
             if not resume:
                 print("No saved chats yet; starting a new one.")
-    opts.model = opts.model or (resume and resume[1].get("model")) or DEFAULT_MODEL
+    kept = load_settings().get("model")  # what /model chose last
+    kept = kept if isinstance(kept, str) and kept.strip() else None
+    chosen = opts.model or (resume and resume[1].get("model"))
+    opts.model = chosen or kept or DEFAULT_MODEL
+    if opts.context is None:  # what /context chose last, else the default
+        kept_size = load_settings().get("context")
+        opts.context = kept_size if isinstance(kept_size, int) and kept_size >= 2048 else DEFAULT_CONTEXT
 
     if opts.context < 2048:
         ap.error("--context must be at least 2048")
@@ -2942,6 +3023,8 @@ def main():
         start_ollama()
         capabilities = check_model(opts.model)
     except OllamaError as e:
+        if isinstance(e, ModelMissing) and not chosen and kept:
+            e = f"{e}. {kept} is the model /model chose last: --model NAME starts with another, and /model NAME keeps it"
         sys.exit(f"error: {e}")
     if opts.dangerously_skip_permissions:
         print(f"{RED}[--dangerously-skip-permissions: every file change and command runs without asking, "

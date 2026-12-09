@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG = open(sys.argv[2], "a")
 CAPS = {"fake:latest": ["completion", "tools", "thinking", "vision"], "other:7b": ["completion"]}
+INFO = {"fake:latest": {"fake.context_length": 262144}}  # model_info: the context it was trained for
 THINKING = {"fake:latest": {"values": [False, "low", "medium", "xhigh"], "default": "medium"}}  # as qwen3.8 shows
 MD = ("Here is **the plan** with `code`:\n\n## Steps\n- first *step*\n- second\n\n| Name | Count |\n|---|---|\n"
       "| alpha | 1 |\n| beta | 22 |\n\n```python\nx = **literal**\n```\nDone, see [docs](https://example.com/docs).")
@@ -62,11 +63,12 @@ class H(BaseHTTPRequestHandler):
         name = name if ":" in name else name + ":latest"
         if self.path == "/api/show":
             if name in CAPS:
-                return self.send_json(200, {"capabilities": CAPS[name],
+                return self.send_json(200, {"capabilities": CAPS[name], "model_info": INFO.get(name, {}),
                                             **({"thinking": THINKING[name]} if name in THINKING else {})})
             return self.send_json(404, {"error": f"model '{name}' not found"})
         if self.path == "/api/generate":
-            LOG.write(json.dumps({"path": "generate", "model": name, "num_ctx": req.get("options", {}).get("num_ctx")}) + "\n"); LOG.flush()
+            LOG.write(json.dumps({"path": "generate", "model": name, "num_ctx": req.get("options", {}).get("num_ctx"),
+                                  "keep_alive": req.get("keep_alive")}) + "\n"); LOG.flush()
             if "SLOW" in req.get("prompt", ""):  # a long pre-read, like a big resumed chat
                 time.sleep(5)
             return self.send_json(200, {"response": "", "done": True})

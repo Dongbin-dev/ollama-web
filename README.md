@@ -70,8 +70,9 @@ cat error.log | ./ollama-web "why does this fail?"   # piped input is added to t
 ```
 
 The default model is `qwen3.8:27b-mlx`, the MLX build for Apple silicon; elsewhere use `--model qwen3.8:27b`.
-`/model` lists installed models and `/model NAME` switches the chat to one; what a model can't do (tools,
-thinking, images) is turned off for it. If Ollama isn't running, the Ollama app is opened; if the model
+`/model` lists installed models and `/model NAME` switches the chat to one, and later chats start with it
+(kept in `~/.ollama_web/settings.json`); `--model NAME` is for one session, and `--resume` continues with the
+chat's model. What a model can't do (tools, thinking, images) is turned off for it. If Ollama isn't running, the Ollama app is opened; if the model
 isn't installed, startup says so and lists the installed ones.
 
 ## In the chat
@@ -162,8 +163,9 @@ isn't installed, startup says so and lists the installed ones.
   rather keep out of its repo go in `instructions/` here, by the folder's path under your home folder:
   `instructions/code/Mayax.md` is for `~/code/Mayax`, after the folder's own file. `/notes` lists the files in use.
 
-The context is 64k tokens (`--context` changes it; Ollama's own default here is 32k). qwen3.8 needs about
-64 KB of memory per token of context, so a full 64k chat adds ~4 GB; a longer chat also re-reads more
+The context is 128k tokens (Ollama's own default here is 32k). `/context SIZE` (e.g. `/context 256k`) changes it for the chat (Ollama loads the model again with it) and later ones (kept in
+`~/.ollama_web/settings.json`), `--context TOKENS` for one session; `/context` alone shows it. qwen3.8 needs about
+64 KB of memory per token of context, so a full 128k chat adds ~8 GB; a longer chat also re-reads more
 slowly when it isn't cached (~140 tokens/s at the start, ~85 by 60k tokens: a 75k-token chat takes ~13 minutes
 before the answer starts; ollama-web waits up to an hour for Ollama's first reply). Ollama drops its copy of a chat when memory runs low;
 when a step then reads the chat again for a minute or more, a dim line says so. That's why a chat is kept under
@@ -224,7 +226,9 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
   Playwright's Chromium), the GitHub CLI, Graphviz for diagrams, voice (`voice.py setup`: the speech model and
   the microphone app), the `ollama-web` alias, and `M-x ollama-web` in Emacs's `init.el`; it says where to get
   Claude Code (for `/claude`) when neither `claude` nor `ai-sandbox` is there
-  (`./install.sh --dry-run` shows what it would do; `./install.sh qwen3.5:9b` for a 16 GB laptop). The
+  (`./install.sh --dry-run` shows what it would do; `./install.sh qwen3.5:9b` for a 16 GB laptop,
+  and chats then start with that model). An older `init.el` line that passes `--context` would win over
+  `/context`, so it says to remove it. The
   first run of `ollama-web` creates `.venv` and installs `requirements.txt`, and later runs install it again
   when it changes.
 - Emacs (`emacs/ollama-web.el`, autoloaded from `~/.emacs.d/init.el`): `M-x ollama-web` opens the chat in a
@@ -243,7 +247,7 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
     chat a question at a chosen point, with today's rules and settings, and checks the answer against
     `expect`/`reject` regexes, so a change to the rules or to ollama-web can be tried on a real failure
     instead of guessed. A case is `tests/replays/NAME.json` (see `mayax-caret.json`): the chat and the point
-    in it (`upto`, the messages kept), the `context` that holds them (default 64k; a chat that doesn't fit isn't
+    in it (`upto`, the messages kept), the `context` that holds them (default 128k; a chat that doesn't fit isn't
     replayed, since Ollama would drop its start), the question, and the patterns a right answer must say (and must not).
     The chat is cut at that point, the system prompt and tools are built as a new chat's would, and the
     question is asked with the tools off (it's about what the chat already holds). Each run prints pass or

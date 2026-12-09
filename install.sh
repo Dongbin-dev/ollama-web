@@ -105,10 +105,13 @@ else
   run xcode-select --install || true
 fi
 
-# Emacs: M-x ollama-web opens the chat in vterm, with a 128k context, never asking before changes.
+# Emacs: M-x ollama-web opens the chat in vterm, never asking before changes.
 init="$HOME/.emacs.d/init.el"
 [ -f "$init" ] || [ ! -f "$HOME/.emacs" ] || init="$HOME/.emacs"
 if grep -qs "ollama-web/emacs" "$init"; then echo "Emacs: already set up in $init"
+  if grep -qs -- "--context [0-9]" "$init"; then
+    echo "  Its ollama-web-command passes --context, which wins over /context: remove \"--context 131072\" there"
+  fi
 elif [ -f "$init" ] || [ -d "$HOME/.emacs.d" ]; then
   echo "+ add M-x ollama-web to $init"
   [ -n "$dry" ] || sed "s|@DIR@|$dir|g" >> "$init" <<'ELISP'
@@ -123,7 +126,7 @@ elif [ -f "$init" ] || [ -d "$HOME/.emacs.d" ]; then
     (autoload 'ollama-web-show-picture "ollama-web")
     (setq ollama-web-command
           (concat (expand-file-name "ollama-web" (file-name-directory dir))
-                  " --context 131072 --dangerously-skip-permissions"))
+                  " --dangerously-skip-permissions"))
     (with-eval-after-load 'vterm
       (add-to-list 'vterm-eval-cmds '("ollama-web-show-picture" ollama-web-show-picture)))))
 ELISP
@@ -132,5 +135,10 @@ if [ -d "$HOME/.emacs.d" ] && ! ls -d "$HOME"/.emacs.d/elpa/vterm-* >/dev/null 2
   echo "Emacs needs the vterm package for M-x ollama-web: in Emacs, M-x package-install RET vterm"
 fi
 
-[ "$model" = qwen3.8:27b-mlx ] || echo "Note: $model isn't the default; start it with: ollama-web --model $model"
+# Another model than ollama-web's default: chats start with it, as after /model NAME.
+if [ "$model" != qwen3.8:27b-mlx ]; then
+  run "$dir/.venv/bin/python" -c 'import sys; sys.path.insert(0, sys.argv[1]); import ollama_web
+ollama_web.save_setting("model", sys.argv[2])' "$dir" "$model"
+  echo "ollama-web starts with $model (/model NAME in the chat changes it)"
+fi
 echo "Done. In Emacs (restart it first): M-x ollama-web. In a new terminal: ollama-web"
