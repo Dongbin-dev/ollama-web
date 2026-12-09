@@ -180,6 +180,7 @@ def fake_bin():
     # when the tests run in a vterm: the chat would ask Emacs to show the tests' pictures.
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "AI_SANDBOX_ACTIVE": "1"}
     env.pop("INSIDE_EMACS", None)
+    env.pop("OLLAMA_WEB_EMACS", None)
     return env
 
 
@@ -1631,9 +1632,15 @@ def thinking_shows_as_a_line_and_ctrl_o_shows_it():
 
     data = fresh_dir("thinking-emacs")
     _, out = session(data, [STARTUP, ("thinkme\r", 2.5), BYE], "--config", str(no_servers(data)),
-                     env={"INSIDE_EMACS": "30.1,vterm"})
+                     env={"INSIDE_EMACS": "30.1,vterm", "OLLAMA_WEB_EMACS": "1"})
     request = f"\x1b]51;Eollama-web-thought {base64.b64encode(thought.encode()).decode()}\x1b\\"
     check(request + "▸ thought for 1s (click to show)" in out, f"in Emacs, the line hands Emacs the thinking: {out[-500:]!r}")
+
+    data = fresh_dir("thinking-vterm-shell")
+    _, out = session(data, [STARTUP, ("thinkme\r", 2.5), BYE], "--config", str(no_servers(data)),
+                     env={"INSIDE_EMACS": "30.1,vterm"})
+    check("ollama-web-thought" not in out and "▸ thought for 1s (Ctrl-O shows it)" in out,
+          f"started from a shell in vterm (no click there), it doesn't: {out[-500:]!r}")
 
 
 EMACS_THOUGHTS = r"""
@@ -1652,6 +1659,7 @@ EMACS_THOUGHTS = r"""
                                             (search-forward (format "thought for %ds" n)) (point))))
           (click (lambda (pos) (ollama-web-click (list 'mouse-1 (list win pos '(0 . 0) 0))))))
       (princ (format "KEPT %S\n" ollama-web--thoughts))
+      (princ (format "MARKED %S\n" (and (string-match-p "ENV=1" (buffer-string)) t)))
       (princ (format "AT %S %S %S\n" (ollama-web--thought-at (funcall line 2))
                      (ollama-web--thought-at (funcall line 3)) (ollama-web--thought-at (point-min))))
       (funcall click (funcall line 2))
@@ -1675,14 +1683,17 @@ def emacs_click_shows_a_thought():
     marks = "".join(f"\\x1b]51;Eollama-web-thought {base64.b64encode(text.encode()).decode()}\\x1b\\\\"
                     f"▸ thought for {n}s (click to show)\\n{after}\\n"
                     for text, n, after in (("FIRST thought\nof two lines", 2, "an answer"), ("SECOND thought", 3, "DONE")))
-    (d / "thoughts.py").write_text(f"import sys, time\nsys.stdout.write('hello\\n{marks}')\nsys.stdout.flush()\n"
-                                   "time.sleep(20)\n")
+    (d / "thoughts.py").write_text("import os, sys, time\n"
+                                   "sys.stdout.write('hello ENV=' + os.environ.get('OLLAMA_WEB_EMACS', '') + '\\n')\n"
+                                   f"sys.stdout.write('{marks}')\nsys.stdout.flush()\ntime.sleep(20)\n")
     setup = f"(setq project {str(PROJECT)!r} dir {str(d)!r} python {PYTHON!r})".replace("'", '"')
+    env = {k: v for k, v in os.environ.items() if k != "OLLAMA_WEB_EMACS"}  # the tests may run in M-x ollama-web
     res = subprocess.run([emacs, "-Q", "--batch", "--eval", setup, "--eval", f"(progn {EMACS_THOUGHTS})"],
-                         capture_output=True, text=True, timeout=60, env={**os.environ, "INSIDE_EMACS": ""})
+                         capture_output=True, text=True, timeout=60, env={**env, "INSIDE_EMACS": ""})
     out = res.stdout + res.stderr
     check('KEPT ("SECOND thought" "FIRST thought\nof two lines")' in out,
           f"the chat's buffer keeps what the chat hands it, newest first: {out[-600:]}")
+    check("MARKED t" in out, f"M-x ollama-web tells the chat it is in its buffer (OLLAMA_WEB_EMACS=1): {out[-600:]}")
     check('AT "FIRST thought\nof two lines" "SECOND thought" nil' in out, f"each line finds its own: {out[-600:]}")
     check('SHOWN "FIRST thought\nof two lines" shadow' in out, f"a click shows it, in grey: {out[-600:]}")
     check('SELECTED "*ollama-web thinking*"' in out, f"it gets the cursor, so q closes it: {out[-600:]}")

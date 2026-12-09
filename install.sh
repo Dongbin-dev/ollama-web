@@ -92,6 +92,10 @@ else run brew install graphviz; fi
 if command -v gh >/dev/null; then echo "GitHub CLI: already installed"
 else run brew install gh; fi
 gh auth status >/dev/null 2>&1 || echo "To let it read GitHub pull requests, sign in once: gh auth login"
+
+# /claude hands tasks to Claude Code: `ai-sandbox claude` on a Pinterest laptop, else your own `claude`.
+if command -v ai-sandbox >/dev/null || command -v claude >/dev/null; then echo "Claude Code: already installed"
+else echo "For /claude (optional), install Claude Code and sign in once: https://claude.com/claude-code"; fi
 # Voice input (F5): the speech model (874 MB) and the small app that records the microphone, ready before the
 # first F5. The app is built with Apple's command line tools, which Homebrew installs.
 if command -v swiftc >/dev/null; then

@@ -941,7 +941,9 @@ class Thinking:
         if not self.text.strip():
             return
         seconds = max(1, round(time.monotonic() - self.start))
-        emacs = pictures.in_emacs_vterm()
+        # Only M-x ollama-web's buffer (OLLAMA_WEB_EMACS) keeps thinkings and has the click; a chat started from a
+        # shell in vterm would make Emacs say "Failed to find command" for each one.
+        emacs = pictures.in_emacs_vterm() and os.environ.get("OLLAMA_WEB_EMACS") == "1"
         hint = " (click to show)" if emacs else " (Ctrl-O shows it)" if self.live else ""
         request = f"\x1b]51;Eollama-web-thought {base64.b64encode(self.text.encode()).decode()}\x1b\\" if emacs else ""
         sys.stdout.write(f"{request}{DIM}{self.prefix}▸ thought for {seconds}s{hint}{RESET}\n")

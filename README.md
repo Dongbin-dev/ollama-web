@@ -115,8 +115,9 @@ isn't installed, startup says so and lists the installed ones.
   the most thinking.
 - The thinking itself isn't shown: a grey `▸ thinking 5s` line while the model thinks becomes
   `▸ thought for 12s` before its answer or tool call. **Ctrl-O** at the prompt shows the last answer's
-  thinking, in grey. In Emacs a click on a `▸ thought for` line shows that step's thinking in a window beside
-  the chat (`q` closes it), and `C-c C-o` is the Ctrl-O (Emacs often has C-o for something else). Saved chats
+  thinking, in grey. In `M-x ollama-web` a click on a `▸ thought for` line shows that step's thinking in a
+  window beside the chat (`q` closes it), and `C-c C-o` is the Ctrl-O (Emacs often has C-o for something
+  else); a chat started from a shell in vterm has only Ctrl-O. Saved chats
   keep the thinking. Notes (tool calls, `[reading... 5s]`) are grey too: Emacs vterm can't show dim text.
 - Before its first file change for a message the model must say what is wrong, with file:line, and every 25
   tool calls what it now knows (with `auto`, it thinks for both). In a replay of a real debugging chat, that
@@ -221,7 +222,8 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
 - `./pack.sh` packs the project for another Mac (`~/Desktop/ollama-web.tgz`), and `./install.sh` sets up a
   new Mac: Homebrew, the Ollama app, Python 3.10+, the model, a browser for web pages (Chrome, or
   Playwright's Chromium), the GitHub CLI, Graphviz for diagrams, voice (`voice.py setup`: the speech model and
-  the microphone app), the `ollama-web` alias, and `M-x ollama-web` in Emacs's `init.el`
+  the microphone app), the `ollama-web` alias, and `M-x ollama-web` in Emacs's `init.el`; it says where to get
+  Claude Code (for `/claude`) when neither `claude` nor `ai-sandbox` is there
   (`./install.sh --dry-run` shows what it would do; `./install.sh qwen3.5:9b` for a 16 GB laptop). The
   first run of `ollama-web` creates `.venv` and installs `requirements.txt`, and later runs install it again
   when it changes.
@@ -230,8 +232,10 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
   into it as one message labeled with its file and lines, and `M-x ollama-web-send-file` puts the file's path
   in for the model to read. The chat's pictures open beside it through vterm (`vterm-eval-cmds`); `init.el`
   registers that, so it also works when `ollama-web` was started from a shell in vterm. Only image files in
-  `~/.ollama_web/pictures/` are shown, since any program in a vterm can ask.
-- `.venv/bin/python tests/run.py` runs the tests (about 7 minutes): unit checks and chats against a fake
+  `~/.ollama_web/pictures/` are shown, since any program in a vterm can ask. The thinking click and `C-c C-o`
+  are only in `M-x ollama-web`'s buffer, which tells the chat so (`OLLAMA_WEB_EMACS=1`); without it the chat
+  doesn't hand Emacs its thinking.
+- `.venv/bin/python tests/run.py` runs the tests (about 10 minutes): unit checks and chats against a fake
   Ollama (`tests/fake_ollama.py`). They don't use the model or the network, and keep all their files in a
   temporary folder. The exception is voice input: it runs the real microphone app (reading a file `say` made,
   not the microphone) and Whisper's smallest model, downloaded once (78 MB) into `scratch/whisper/`.

@@ -30,6 +30,9 @@ do. If it says Emacs needs the `vterm` package, run `M-x package-install RET vte
 
 Optional:
 - `gh auth login`, so the model can read your GitHub pull requests.
+- Claude Code, for `/claude`: on a Pinterest laptop ollama-web runs it through `ai-sandbox claude`, else
+  through `claude`. If `install.sh` says it's missing, install it and sign in once
+  (https://claude.com/claude-code).
 - To keep your saved chats, copy `~/.ollama_web/` from this Mac to the new one.
 
 ## Start and stop
@@ -53,8 +56,8 @@ To get a new version after a change, quit with `/bye` and open it again. The fir
 - **Shift+→ / Shift+←** give the model more or less thinking for this chat: off, auto, low, medium, xhigh.
   It starts at xhigh, the most careful and the slowest; `/think LEVEL` changes where later chats start.
 - The model's thinking shows as one grey line, `▸ thought for 12s`. **Ctrl-O** shows the last answer's
-  thinking. In Emacs, **click** the line to read that thinking beside the chat (`q` closes it), or press
-  `C-c C-o`.
+  thinking. In `M-x ollama-web`, **click** the line to read that thinking beside the chat (`q` closes it), or
+  press `C-c C-o`.
 
 ## Ask by voice
 
@@ -68,7 +71,8 @@ To get a new version after a change, quit with `/bye` and open it again. The fir
   code blocks or link addresses. Your next message, F5, or Ctrl-C stops it.
 - `/speak on` reads every answer aloud, `/speak off` none, and `/speak voice` only answers to spoken questions
   (the default).
-- English and Chinese both work. Everything stays on this Mac, and the recording is deleted once it's text.
+- English and Chinese both work; Chinese answers are read in a Chinese voice (Tingting) at 1.5 times its
+  speed. Everything stays on this Mac, and the recording is deleted once it's text.
 
 ## Files, screenshots, pictures
 
@@ -130,5 +134,5 @@ by itself when it passes 32k tokens; `/resume` still has the full one.
 
 ## Tests
 
-`.venv/bin/python tests/run.py` runs all the tests (about 8 minutes); `tests/run.py voice` runs only those
+`.venv/bin/python tests/run.py` runs all the tests (about 10 minutes); `tests/run.py voice` runs only those
 with "voice" in their name.

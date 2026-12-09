@@ -174,7 +174,9 @@ continues the most recent one."
     (unless buf
       (when-let* ((old (get-buffer ollama-web-buffer-name)))
         (kill-buffer old))  ; a chat that has exited
-      (let ((vterm-shell (concat ollama-web-command (if resume " --resume" ""))))
+      ;; OLLAMA_WEB_EMACS: this buffer keeps the chat's thinking and has the click, so the chat hands it over.
+      (let ((vterm-shell (concat ollama-web-command (if resume " --resume" "")))
+            (vterm-environment (cons "OLLAMA_WEB_EMACS=1" vterm-environment)))
         (setq buf (vterm ollama-web-buffer-name)))
       (with-current-buffer buf
         (ollama-web-keys-mode 1)))
