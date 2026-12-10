@@ -83,6 +83,14 @@ isn't installed, startup says so and lists the installed ones.
   has: paste, add your question, press Enter. Option+Enter (Esc, Enter; in Emacs vterm also Shift+Enter)
   starts a new line. Ctrl-C clears the line; Ctrl-D or `/bye` exits. A dim line under each answer marks where
   the next `>>>` prompt starts.
+- While the model works you can type your next message, as in Claude Code: it shows in a grey `>>>` line under
+  the output (the keys never land in the answer), and Enter queues it (`[1 queued]`; a paste stays one message,
+  Option+Enter starts a new line). The model reads queued messages right after its next tool step, so it can
+  change course mid-task; if it calls no more tools, they're sent after the answer, in order. A queued command
+  (e.g. `/think low`) waits until the answer is done, and so does everything queued after it. Ctrl-C stops the
+  answer and puts what was queued or half-typed back at the prompt, unsent (also a message the model got just
+  before the stop: the stopped part of the answer is dropped). A question such as `Allow? [y/N]` takes the keys
+  while it waits, so a queued message can't answer it.
 - Answers are formatted as they stream (bold, `code`, headings, lists, tables), wrapped at words with
   bullets lined up. Links show as their text and a number, with the addresses listed at the end; code
   blocks get a thin frame and print as written so they copy cleanly, and `/copy code` copies the last one

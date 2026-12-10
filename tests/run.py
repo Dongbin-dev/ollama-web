@@ -1767,6 +1767,65 @@ def emacs_click_shows_a_thought():
     check('ELSEWHERE "*ollama-web*"' in out, f"a click elsewhere is a plain click: {out[-600:]}")
 
 
+EMACS_TYPING = r"""
+(add-to-list 'load-path (car (file-expand-wildcards (expand-file-name "~/.emacs.d/elpa/vterm-*"))))
+(add-to-list 'load-path (expand-file-name "emacs" project))
+(require 'ollama-web)
+(setq ollama-web-command cmd)
+(defun screen (buf) (with-current-buffer buf (buffer-substring-no-properties 1 (point-max))))
+(defun wait-for (buf re secs)
+  (let ((deadline (+ (float-time) secs)))
+    (while (and (< (float-time) deadline) (not (string-match-p re (screen buf)))) (accept-process-output nil 0.05))))
+(defun pause (secs) (let ((end (+ (float-time) secs))) (while (< (float-time) end) (accept-process-output nil 0.05))))
+(let ((buf (ollama-web)))
+  (wait-for buf ">>> " 20)
+  (pause 3)
+  (with-current-buffer buf
+    (vterm-send-string (concat "replay:" answer " slow crawl")) (vterm-send-return)
+    (when type
+      (pause 1)
+      (vterm-send-string "first queued") (vterm-send-return)
+      (pause 2.5)
+      (dolist (c (string-to-list "typed while it streams")) (vterm-send-string (string c)) (pause 0.08))
+      (princ (format "MID-START\n%s\nMID-END\n" (screen buf)))
+      (vterm-send-return)))
+  (wait-for buf "The end\\." 30)
+  (pause 4)
+  (princ (format "SCREEN-START\n%s\nSCREEN-END\n" (screen buf))))
+"""
+
+
+@test
+def emacs_typing_while_it_answers_leaves_the_answer_as_it_was():
+    emacs = shutil.which("emacs") or "/Applications/Emacs.app/Contents/MacOS/Emacs"
+    if not os.access(emacs, os.X_OK) or not list(Path("~/.emacs.d/elpa").expanduser().glob("vterm-*")):
+        print("      (skipped: needs Emacs with the vterm package)")
+        return
+    # A Markdown answer streamed in vterm, once untouched and once while the user types and queues two messages.
+    answer = ("## Plan\n\n" + "".join(f"- step {i}: **bold** and `code` with more words to wrap around the edge\n"
+                                      for i in range(14))
+              + "\n| Name | Count |\n|---|---|\n| alpha | 1 |\n| beta | 22 |\n\n```sh\necho done\n```\nThe end.\n")
+    sent = lambda: [r["msgs"][-1][1] for r in OLLAMA.requests() if r["msgs"] and r["msgs"][-1][0] == "user"]
+    screens, mid = {}, ""
+    for typing in (False, True):
+        data, start = fresh_dir(f"emacs-typing-{typing}"), len(sent())
+        (data / "answer.md").write_text(answer)
+        cmd = " ".join(ollama_web_cmd(data, "--config", str(no_servers(data))))
+        setup = f'(setq project "{PROJECT}" answer "{data / "answer.md"}" cmd "{cmd}" type {"t" if typing else "nil"})'
+        res = subprocess.run([emacs, "-Q", "--batch", "--eval", setup, "--eval", f"(progn {EMACS_TYPING})"],
+                             capture_output=True, text=True, timeout=120, env={**fake_bin(), "INSIDE_EMACS": ""})
+        out = res.stdout + res.stderr
+        screen = out.split("SCREEN-START\n")[-1].split("\nSCREEN-END")[0]
+        screens[typing] = screen[screen.find("Plan"):screen.find("The end.") + len("The end.")]
+        if typing:
+            mid = out.split("MID-START\n")[-1].split("\nMID-END")[0]
+            check(sent()[start + 1:] == ["first queued", "typed while it streams"] and
+                  ">>> typed while it streams\nECHO lines=1 chars=22" in screen, f"both sent after it: {screen[-600:]}")
+    check(screens[False] and screens[False] == screens[True] and "Name  │ Count" in screens[True],
+          f"the answer is the same as without typing: {screens[True]!r}")
+    check("\n[1 queued] >>> typed while it streams" in mid, f"the typing shows under the streaming answer: {mid[-600:]}")
+
+
 @test
 def undo_command():
     data = fresh_dir("undo")
@@ -2505,6 +2564,50 @@ def voice_cancel_silence_and_no_microphone():
     check("Privacy & Security > Microphone" in re.sub(r"\s+", " ", out) and len(OLLAMA.requests()) == start,
           f"says where to allow the microphone: {out[-800:]}")
     check(left_behind(data) == [], f"nothing kept: {left_behind(data)}")
+
+
+@test
+def messages_typed_while_the_model_works_are_queued():
+    sent = lambda: [r["msgs"][-1][1] for r in OLLAMA.requests() if r["msgs"] and r["msgs"][-1][0] == "user"]
+    # Typed during an answer: not echoed into it; Enter queues (an arrow key does nothing, a paste stays one
+    # message), the queued ones go next in order, and what wasn't sent waits at the prompt.
+    data, start = fresh_dir("queue"), len(sent())
+    _, out = session(data, [STARTUP, ("slow\r", 0.8), ("next \x1b[Done\r", 0.4),
+                            ("\x1b[200~pasted\nlines\x1b[201~\r", 0.4), ("half", 5), ("\r", 1.5), BYE],
+                     "--config", str(no_servers(data)))
+    check(sent()[start:] == ["slow", "next one", "pasted\nlines", "half"],
+          f"queued, then sent in order: {sent()[start:]}")
+    check("[2 queued] >>> half" in out and ">>> next one" in out and "ECHO lines=1 chars=4" in out
+          and "next one" not in out.split("ECHO lines=1 chars=4")[0].split("[2 queued]")[0],
+          f"shown under the answer, not in it: {out[-1500:]}")
+
+    # Queued while it runs a tool: the model reads it with the tool's results and can change course.
+    data, start = fresh_dir("queue-steer"), len(sent())
+    _, out = session(data, [STARTUP, ("steerme\r", 1), ("look at b.txt\r", 4), BYE], "--config", str(no_servers(data)))
+    saved = json.loads(next((data / "chats").glob("*.json")).read_text())["messages"]
+    check("STEERED BY look at b.txt" in out and "look at b.txt  [queued: the model reads it now]" in out
+          and sent()[start:] == ["steerme", "look at b.txt"], f"the model gets it after the tool step: {out[-900:]}")
+    check([m["role"] for m in saved] == ["user", "assistant", "tool", "user", "assistant"]
+          and saved[3]["content"] == "look at b.txt", f"the chat keeps it where the model read it: {saved}")
+
+    # A queued command waits until the answer is done, and so does what was queued after it.
+    data, start = fresh_dir("queue-command"), len(sent())
+    _, out = session(data, [STARTUP, ("steerme\r", 1), ("/think low\r", 0.3), ("after it\r", 4), BYE],
+                     "--config", str(no_servers(data)))
+    check("NOT STEERED" in out and sent()[start:] == ["steerme", "after it"]
+          and json.loads((data / "settings.json").read_text()) == {"think": "low"},
+          f"the command ran after the answer, then the message: {sent()[start:]} {out[-700:]}")
+
+    # Ctrl-C: nothing queued is sent; it waits at the prompt. Also a message the model got, if the answer stops
+    # before the model answers it (the stopped part goes, so the message comes back to send again).
+    data, start = fresh_dir("queue-stop"), len(sent())
+    _, out = session(data, [STARTUP, ("slow\r", 0.8), ("later one\r", 0.4), ("\x03", 1.5), ("\r", 1.5),
+                            ("steerme\r", 1), ("go slowly\r", 3), ("\x03", 1.5), ("\r", 5), BYE],
+                     "--config", str(no_servers(data)))
+    check(sent()[start:] == ["slow", "later one", "steerme", "go slowly", "go slowly"] and "[interrupted]" in out,
+          f"sent only from the prompt after Ctrl-C: {sent()[start:]} {out[-900:]}")
+    saved = json.loads(next((data / "chats").glob("*.json")).read_text())["messages"]
+    check([m["content"] for m in saved].count("go slowly") == 1, f"in the chat once: {[m['content'] for m in saved]}")
 
 
 @test

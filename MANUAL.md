@@ -54,6 +54,8 @@ To get a new version after a change, quit with `/bye` and open it again. The fir
 - **Option+Enter** starts a new line. A paste stays one message, however long.
 - **↑** brings back your earlier messages, also from past sessions.
 - **Ctrl-C** clears the line, or stops an answer (in Emacs vterm: `C-c C-c`).
+- **While it answers**, type your next message and press Enter: it waits in a grey line under the answer, and
+  the model reads it after its current step (it can change course). Ctrl-C brings it back to the prompt, unsent.
 - **Shift+→ / Shift+←** give the model more or less thinking for this chat: off, auto, low, medium, xhigh.
   It starts at xhigh, the most careful and the slowest; `/think LEVEL` changes where later chats start.
 - The model's thinking shows as one grey line, `▸ thought for 12s`. **Ctrl-O** shows the last answer's

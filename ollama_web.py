@@ -16,6 +16,7 @@ Usage: ollama-web [--model qwen4:35b-a3b-nvfp4] [--think auto|off|on|low|medium|
 import argparse
 import asyncio
 import base64
+import codecs
 import concurrent.futures
 import dataclasses
 import datetime
@@ -40,7 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from pathlib import Path
 
 import claude_code
@@ -193,6 +194,188 @@ def discard_typeahead():
     return pending
 
 
+class TypeAhead:
+    """What the user types while the model works: a grey line under the output, and Enter queues it (like Claude
+    Code). The terminal doesn't echo meanwhile, so the keys can't land in the answer, and Ctrl-C still interrupts.
+
+    The line is drawn under the output after each write and erased before the next one, so streamed text, the
+    Markdown redraws and the "[reading...]" lines go on as before; VT100's save/restore cursor (ESC 7/8) and
+    index/reverse index (ESC D/M) move between the two without losing the output's column or colors. Nothing is
+    drawn until the user types. take() hands queued messages to the model after a tool step (answer()); stop()
+    returns the rest and the half-typed text. paused() gives the terminal back for a question (ask_user).
+    """
+
+    DRAW = "\033D\033M\0337\033D\r\033[K"  # a row below the output (scrolling if needed), then go there
+    ERASE = "\0337\033D\r\033[K\0338"
+    PASTE_ON, PASTE_OFF = "\033[?2004h", "\033[?2004l"  # a paste arrives whole, its lines one message
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.queued, self.text, self.history = [], "", None
+        self.active = self.shown = False
+        self._thread, self._stop, self._saved, self._out = None, threading.Event(), None, None
+
+    class _Out:
+        """sys.stdout while the line is up: each write erases it first and draws it again after."""
+
+        def __init__(self, owner, real):
+            self.owner, self.real = owner, real
+
+        def write(self, data):
+            with self.owner.lock:
+                self.owner._erase()
+                n = self.real.write(data)
+                self.owner._draw()
+                return n
+
+        def __getattr__(self, name):  # flush, isatty, fileno, encoding...
+            return getattr(self.real, name)
+
+    def start(self, history=None, text=""):
+        """Take the keys until stop(), going on from text (typed during the last answer); only in a terminal."""
+        if self.active or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return
+        self.history, self.text, self.active = history, text, True
+        self._listen()
+        with self.lock:
+            self._draw()
+
+    def _listen(self):
+        fd = sys.stdin.fileno()
+        self._saved = termios.tcgetattr(fd)
+        quiet = termios.tcgetattr(fd)
+        quiet[3] &= ~(termios.ECHO | termios.ICANON)  # ISIG stays: Ctrl-C interrupts as before
+        quiet[6][termios.VMIN], quiet[6][termios.VTIME] = 1, 0
+        termios.tcsetattr(fd, termios.TCSANOW, quiet)  # TCSANOW: keys typed already are kept, not dropped
+        self._out = self._Out(self, sys.stdout)
+        sys.stdout = self._out
+        self._out.real.write(self.PASTE_ON)
+        self._out.real.flush()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._read, args=(fd,), daemon=True)
+        self._thread.start()
+
+    def _unlisten(self):
+        self._stop.set()
+        self._thread.join()
+        with self.lock:
+            self._erase()
+            sys.stdout = self._out.real
+            sys.stdout.write(self.PASTE_OFF)
+            sys.stdout.flush()
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, self._saved)
+
+    def stop(self):
+        """Give the terminal back; returns (queued messages, the text typed but not sent)."""
+        if not self.active:
+            return [], ""
+        self._unlisten()
+        self.active = False
+        queued, text, self.queued, self.text = self.queued, self.text, [], ""
+        return queued, text
+
+    @contextmanager
+    def paused(self):
+        """The terminal as it was (echo, the line gone) while the user answers a question; the typing stays."""
+        if not self.active:
+            yield
+            return
+        self._unlisten()
+        try:
+            yield
+        finally:
+            self._listen()
+            with self.lock:
+                self._draw()
+
+    def take(self):
+        """The queued messages up to the first command (a command waits until the answer is done)."""
+        with self.lock:
+            n = next((i for i, text in enumerate(self.queued)
+                      if text.split(maxsplit=1)[0] in (*COMMANDS, *EXIT_COMMANDS)), len(self.queued))
+            taken, self.queued = self.queued[:n], self.queued[n:]
+            if taken:
+                self._erase()
+                self._draw()
+            return taken
+
+    def put_back(self, texts):
+        """Messages the model didn't get after all (the answer stopped first): first in the queue again."""
+        with self.lock:
+            self.queued[:0] = texts
+
+    def _read(self, fd):
+        decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
+        pending, pasting = "", False  # pending: an escape sequence so far
+        while not self._stop.is_set():
+            if not select.select([fd], [], [], 0.05)[0]:
+                continue
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                return
+            with self.lock:
+                for ch in decode(data):
+                    if pending:
+                        pending += ch
+                        if pending in ("\033[", "\033O") or pending[1] == "[" and not "@" <= ch <= "~":
+                            continue  # ESC [ ... goes on until its final byte, ESC O (F1-F4) takes one more
+                        if pending == "\033\r":  # Option+Enter: a new line in the message, as at the prompt
+                            self.text += "\n"
+                        elif pending in ("\033[200~", "\033[201~"):
+                            pasting = pending == "\033[200~"
+                        pending = ""  # arrows, Shift+arrows, F5, Alt+key and the like do nothing here
+                    elif ch == "\033":
+                        pending = ch
+                    elif ch in "\r\n":
+                        if pasting:
+                            self.text += "\n"
+                        elif self.text.strip():
+                            self.queued.append(self.text.strip())
+                            if self.history:
+                                self.history.append_string(self.queued[-1])  # for ↑, as if sent at the prompt
+                            self.text = ""
+                    elif ch in "\x7f\b":
+                        self.text = self.text[:-1]
+                    elif ch == "\x15":  # Ctrl-U
+                        self.text = ""
+                    elif ch == "\t" or ch >= " ":
+                        self.text += ch
+                self._erase()
+                self._draw()
+
+    def _line(self):
+        """The queue's size and the end of what is being typed (where the user types), in one row."""
+        start = (f"[{len(self.queued)} queued] " if self.queued else "") + ">>> "
+        room = shutil.get_terminal_size().columns - 1 - len(start)  # -1: no wrap
+        tail, used = [], 0
+        for ch in reversed(self.text):
+            ch = {"\n": "↵", "\t": " "}.get(ch, ch)
+            width = max(wcwidth(ch), 0)
+            if used + width > room - 1:  # 1 for the …
+                tail.append("…")
+                break
+            tail.append(ch)
+            used += width
+        return start + "".join(reversed(tail))
+
+    def _draw(self):
+        if not (self.text or self.queued) or self.shown:
+            return
+        real = self._out.real
+        real.write(f"{self.DRAW}{DIM}{self._line()}{RESET}\0338")
+        real.flush()
+        self.shown = True
+
+    def _erase(self):
+        if self.shown:
+            self._out.real.write(self.ERASE)
+            self.shown = False
+
+
+TYPING = TypeAhead()
+
+
 def ask_user(message, schema, approve=None, paused=False):
     """Show a server's question (e.g. a diff to approve) and return the answer as an ElicitResult.
 
@@ -212,23 +395,24 @@ def ask_user(message, schema, approve=None, paused=False):
         return ElicitResult(action="accept", content={name: True for name in properties})
     if paused:
         print(f"{DIM}[--yes is paused in this chat: it has web content, which could steer the model; /clear resets]{RESET}")
-    if discard_typeahead():
-        print(f"{DIM}[ignored what you typed while the model was working]{RESET}")
-    try:
-        if input("Allow? [y/N] ").strip().lower() not in ("y", "yes"):
+    with TYPING.paused():  # what the user types while the model works stays queued; the answer is typed here
+        if discard_typeahead():
+            print(f"{DIM}[ignored what you typed while the model was working]{RESET}")
+        try:
+            if input("Allow? [y/N] ").strip().lower() not in ("y", "yes"):
+                return ElicitResult(action="decline")
+            content = {}
+            for name, prop in properties.items():
+                if prop.get("type") == "boolean":
+                    content[name] = True  # covered by the "yes" above
+                else:
+                    raw = input(f"  {prop.get('title') or name}: ")
+                    content[name] = {"integer": int, "number": float}.get(prop.get("type"), str)(raw)
+        except EOFError:  # no terminal to ask: never approve by default
+            return ElicitResult(action="cancel")
+        except ValueError:
             return ElicitResult(action="decline")
-        content = {}
-        for name, prop in properties.items():
-            if prop.get("type") == "boolean":
-                content[name] = True  # covered by the "yes" above
-            else:
-                raw = input(f"  {prop.get('title') or name}: ")
-                content[name] = {"integer": int, "number": float}.get(prop.get("type"), str)(raw)
-    except EOFError:  # no terminal to ask: never approve by default
-        return ElicitResult(action="cancel")
-    except ValueError:
-        return ElicitResult(action="decline")
-    return ElicitResult(action="accept", content=content)
+        return ElicitResult(action="accept", content=content)
 
 
 def _settle(future, result):
@@ -1286,7 +1470,7 @@ def run_update_plan(chat, args):
 
 def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tools_off=False, think_first=False,
            think_at_checks=False, local_tools=None, prefix="", max_tools=None, stop_at=None, on_text=None,
-           on_thought=None):
+           on_thought=None, take_queued=None):
     """Run model turns until it stops calling tools; prints output as it streams.
 
     local_tools: ollama-web's own tools (name -> function(args) -> text, or (text, base64 images)), run instead
@@ -1296,6 +1480,8 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     prefix: printed before every tool-call line (e.g. the helper's steps, dim and indented).
     on_text: called with the answer's text as it streams in (e.g. to read it aloud), and "\n" after each step.
     on_thought: called with each step's thinking and its seconds; only a line shows it (Thinking).
+    take_queued: returns the user messages queued while the model worked (Chat._take_queued); they follow a
+    tool step's results, so the model reads them before it goes on (and can change course).
     max_tools: at most this many tool calls. A call past it gets "tools are off" back (the tool list stays
     unchanged, so the cache stays) and the answer ends at once with "stopped_for_tools", so the caller can ask
     for the answer: a model that wants more tools rarely writes one by itself (a helper asked twice more).
@@ -1459,6 +1645,10 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             messages[-1]["content"] += CHECKPOINT.format(n=used + len(calls))
             think_now = think_at_checks
         used += len(calls)
+        for message in take_queued() if take_queued else ():
+            messages.append(message)
+            added += rough_tokens(message)
+            think_now = think_at_checks  # the user steering: a step that decides much
         stats["estimated_tokens"] += added
         tokens = stats["estimated_tokens"]
         full = context_limit and tokens >= TOOL_LOOP_STOP * context_limit
@@ -1672,6 +1862,7 @@ what is still open, and the next step you were about to take. Keep any list of f
 me in full. Mark each conclusion as checked (and by what) or unchecked. Write plain notes, under 600 words, in \
 the conversation's language. Don't call tools."""
 
+EXIT_COMMANDS = ("/bye", "/exit", "/quit")
 COMMANDS = {  # name -> (arguments, what it does)
     "/think": ("[off|auto|low|medium|xhigh]", "how much the model thinks: more is slower and more careful (default "
                "xhigh); kept for later chats. Shift+←/→ change it for this chat"),
@@ -1902,6 +2093,7 @@ class Chat:
         self._warming, self._notes = [], []
         self._warm_lock, self._warm_at, self._warm_soon = threading.Lock(), 0, False  # see _warm_up_soon
         self.thoughts = []  # the last answer's thinking: (text, seconds) a step, for Ctrl-O
+        self.delivered = []  # (text, message) the user queued and this answer handed the model (TypeAhead)
         self._configure(opts.model, capabilities, THINK_LEVELS[opts.think])
 
     def _system(self):
@@ -2079,7 +2271,7 @@ class Chat:
         """
         turn_start = len(self.messages)
         self.messages.append(message)
-        self.thoughts = []
+        self.thoughts, self.delivered = [], []
         hard = self.auto_think and looks_hard(message["content"])
         if hard:
             print(f"{DIM}[thinking on for this one]{RESET}")
@@ -2088,7 +2280,8 @@ class Chat:
             stats = answer(self.hub, self.cfg, self.messages, self.opts.verbose, self.markdown,
                            self.loaded_context or self.cfg.num_ctx, think_first=hard,
                            think_at_checks=self.auto_think, local_tools=self.local_tools,
-                           stop_at=self.opts.compact_at, on_text=self.speaker.feed, on_thought=self._thought)
+                           stop_at=self.opts.compact_at, on_text=self.speaker.feed, on_thought=self._thought,
+                           take_queued=self._take_queued)
         except BaseException as e:
             turn = range(turn_start, len(self.messages))
             check = next((i for i in turn if self.messages[i] == {"role": "user", "content": DONE_CHECK}), None)
@@ -2102,6 +2295,8 @@ class Chat:
             else:
                 self.partial = bool(ran)
                 del self.messages[ran[-1] + 1 if ran else turn_start:]
+            # A queued message cut off with the rest goes back to the queue, so the prompt offers it again.
+            TYPING.put_back([text for text, sent in self.delivered if not any(m is sent for m in self.messages)])
             dropped = isinstance(e, OllamaError) and "image" in str(e).lower() and \
                 drop_unreadable_images(self.messages, turn_start)
             if dropped:
@@ -2116,6 +2311,15 @@ class Chat:
         self.tokens = stats["estimated_tokens"]
         self.save()
         return stats
+
+    def _take_queued(self):
+        """answer()'s take_queued: what the user queued while it worked, shown where the model reads it."""
+        messages = []
+        for text in TYPING.take():
+            print(f">>> {text}{DIM}  [queued: the model reads it now]{RESET}")
+            messages.append(user_message(text, self.cfg.vision))
+            self.delivered.append((text, messages[-1]))
+        return messages
 
     def listen(self, typed):
         """/voice, F5 and Option+V: record what the user says. Returns typed with the words heard (see with_heard);
@@ -2642,6 +2846,8 @@ class Chat:
             for name, (args, text) in [*COMMANDS.items(), ("/bye", ("", "exit (or Ctrl-D)"))]:
                 print(f"  {f'{name} {args}':<36}{text}")
             print(f"{DIM}  Option+Enter (or Esc, Enter) starts a new line; a paste stays one message.{RESET}")
+            print(f"{DIM}  While the model works, type and press Enter to queue a message: it reads it after its next "
+                  f"tool step.{RESET}")
             print(f"{DIM}  Hold F5 (the microphone key) or Option+V while you speak, or tap it to start and again to "
                   f"finish, like /voice.{RESET}")
             print(f"{DIM}  Shift+→ / Shift+← at the prompt: more or less thinking, for this chat (now "
@@ -2883,25 +3089,31 @@ def chat(hub, opts, capabilities, resume=None):
                              prompt_continuation="... ").prompt
 
     ruled = True  # nothing to set apart before the first prompt
-    draft = None  # the next prompt's text: what was typed before a recording that heard nothing
+    draft = None  # the next prompt's text: typed before a recording that heard nothing, or while the model worked
+    waiting = []  # messages queued while the model worked that it didn't read yet: sent next, in order
     while True:
         if not ruled:  # a line under each answer, so the next >>> is easy to find in a long scrollback
             print(f"{DIM}{'─' * max(10, shutil.get_terminal_size().columns - 1)}{RESET}")  # -1: no wrap
             ruled = True
-        try:
-            prompt = CLAUDE_PROMPT if session.claude_mode else ">>> "
-            line = read(prompt, default=draft) if draft else read(prompt)
-        except KeyboardInterrupt:  # like `ollama run`: Ctrl-C drops what was typed or pasted, not the chat
-            if session.speaker.stop():
-                print(f"{DIM}[stopped reading aloud]{RESET}")
-            else:
-                print(f"{DIM}Use Ctrl-D or /bye to exit.{RESET}")
+        prompt = CLAUDE_PROMPT if session.claude_mode else ">>> "
+        if waiting:
+            line = waiting.pop(0)
+            print(f"{prompt}{line}")
+        else:
+            try:
+                line = read(prompt, default=draft) if draft else read(prompt)
+            except KeyboardInterrupt:  # like `ollama run`: Ctrl-C drops what was typed or pasted, not the chat
+                if session.speaker.stop():
+                    print(f"{DIM}[stopped reading aloud]{RESET}")
+                else:
+                    print(f"{DIM}Use Ctrl-D or /bye to exit.{RESET}")
+                draft = None
+                continue
+            except EOFError:
+                print()
+                break
             draft = None
-            continue
-        except EOFError:
-            print()
-            break
-        draft, voiced = None, False
+        voiced = False
         if not isinstance(line, VoiceKey) and line.split(maxsplit=1)[:1] == ["/voice"]:
             line = VoiceKey(Document(line.strip().removeprefix("/voice").strip()))  # typed after it comes first
         if isinstance(line, VoiceKey):  # F5 or Option+V, or /voice: what was said is sent at once
@@ -2919,14 +3131,19 @@ def chat(hub, opts, capabilities, resume=None):
         session.speaker.stop()  # the last answer's, if it's still being read
         cmd, arg = (line.split(maxsplit=1) + [""])[:2]
         ruled = False
-        if cmd in ("/bye", "/exit", "/quit"):
+        if cmd in EXIT_COMMANDS:
             break
         is_command = cmd in COMMANDS  # anything else, e.g. a dragged-in /Users/... image path, is a message
         started = time.monotonic()
         kept = " The tools that already ran are kept; say \"continue\" to let the model finish."
         mode = session.speaker.mode
-        if (not is_command or cmd in ("/retry", "/claude")) and (mode == "on" or mode == "voice" and voiced):
+        turn = not is_command or cmd in ("/retry", "/claude")  # the model works: the user can type the next ones
+        if turn and (mode == "on" or mode == "voice" and voiced):
             session.speaker.begin()  # read aloud as it's written
+        if turn:
+            TYPING.start(session.history, draft.text if isinstance(draft, Document) else draft or "")
+            draft = None
+        stopped = True
         try:
             if cmd == "/retry":
                 stats = session.retry(arg.strip())
@@ -2941,16 +3158,22 @@ def chat(hub, opts, capabilities, resume=None):
                 stats = session.ask(line)
             after_answer(session, stats)
             session.speaker.end()
+            stopped = False
         except KeyboardInterrupt:
             session.speaker.stop()
             print(RESET + "\n[interrupted]" + (kept if session.partial else ""))
-            continue
         except Exception as e:  # e.g. Ollama restarted or ran out of memory: say so and keep the conversation
             session.speaker.end()
-            again = kept if session.partial else "" if is_command and cmd not in ("/retry", "/claude") \
-                else " Press ↑ to send it again."
+            again = kept if session.partial else "" if not turn else " Press ↑ to send it again."
             print(f"{RESET}\n{RED}[error: {error_text(e)}]{RESET}{again}")
+        finally:
+            queued, typed = TYPING.stop()
+        if stopped:  # what was queued isn't sent after a stop: it waits at the prompt, to send or change
+            draft = "\n".join(waiting + queued + ([typed] if typed else [])) or None
+            waiting = []
             continue
+        waiting += queued
+        draft = typed or None
         if opts.notify_after and time.monotonic() - started >= opts.notify_after:
             notify(time.monotonic() - started)
     session.speaker.stop()
@@ -3052,6 +3275,7 @@ def main():
         print(RESET)
         sys.exit(f"error: {e}")
     finally:
+        TYPING.stop()  # the terminal echoes again, whatever ended the chat (e.g. a second Ctrl-C as it stopped)
         hub.close()
         pictures.remove_private(DATA_DIR / "pictures")  # a private chat's pictures go with it
 

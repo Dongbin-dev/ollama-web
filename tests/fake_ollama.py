@@ -8,6 +8,8 @@ Replies depend on the last user message:
   tool-then-boom     a command, then a failure   bigtool        a command with ~7,000 characters of output
   md                 a Markdown reply            CODE...        a reply with two code blocks
   slow               waits 3 s first             Summarize...   a summary (/compact)
+  steerme            waits 2.5 s, then update_plan; after its result "NOT STEERED", or "STEERED BY ..." when a
+                     user message (queued while it worked) follows the result
   thinkme            thinks for 1.2 s ("Let me THINK about it. ... Second LINE of thought."), then answers
   flaky              works, then fails the next time (for /retry)
   badimage           read_image pic.png, then fails like Ollama on an image it can't decode
@@ -17,7 +19,7 @@ Replies depend on the last user message:
                      "HELPER FOUND ...", and the main model answers "MAIN GOT " + the helper's tool result
   helpmany           the same with task "COUNT MANY": a helper that keeps listing even when the tools are off,
                      and answers "HELPER STOPPED" only when asked to in so many words (HELPER_WRAP_UP)
-  replay:PATH        streams the text of the file PATH
+  replay:PATH        streams the text of the file PATH (after 3 s with "slow"; slowly with "crawl")
   drawme, drawbad    draw_diagram with an SVG (drawbad: broken XML)    drawdot   draw_diagram with a Graphviz graph
   webpic URL         show_web_picture URL                 readback   read_image of the last picture shown
   (warm-up)          pre-reading a chat with a message containing "slow-warm-up" takes 5 s
@@ -116,7 +118,12 @@ class H(BaseHTTPRequestHandler):
             line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
         if msgs[-1]["role"] == "user" and "so the tools are off" in last and any(m["content"] == "COUNT MANY" for m in msgs):
             line({"message": {"role": "assistant", "content": "HELPER STOPPED"}}); return done()
+        if msgs[-1]["role"] == "user" and msgs[-2]["role"] == "tool" and any(m["content"] == "steerme" for m in msgs):
+            time.sleep(3 if "slowly" in last else 0)
+            line({"message": {"role": "assistant", "content": "STEERED BY " + last}}); return done()
         if msgs[-1]["role"] == "tool":
+            if first_user == "steerme":
+                line({"message": {"role": "assistant", "content": "NOT STEERED"}}); return done()
             if first_user in ("editme", "editslow"):  # a change: ollama-web first asks why, then lets it run
                 if "not run yet" in last:
                     call = {"function": {"name": "write_file", "arguments": {"path": "made.txt", "content": "hi\n"}}}
@@ -177,6 +184,10 @@ class H(BaseHTTPRequestHandler):
             line({"message": {"role": "assistant", "content": "THOUGHT ANSWER"}}); return done()
         if last == "slow":
             time.sleep(3)
+        if last == "steerme":
+            time.sleep(2.5)
+            call = {"function": {"name": "update_plan", "arguments": {"steps": [{"step": "look", "status": "doing"}]}}}
+            line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
         if last.startswith("CODE"):
             line({"message": {"role": "assistant", "content": "Two blocks:\n```sh\necho one\n```\nand\n```python\nprint(2)\n```\n"}}); return done()
         if last == "planme":
@@ -224,7 +235,8 @@ class H(BaseHTTPRequestHandler):
             time.sleep(3 if "slow" in last else 0)
             text = open(m[1]).read()
             for i in range(0, len(text), 6):
-                line({"message": {"role": "assistant", "content": text[i:i + 6]}}); self.wfile.flush(); time.sleep(0.003)
+                line({"message": {"role": "assistant", "content": text[i:i + 6]}}); self.wfile.flush()
+                time.sleep(0.02 if "crawl" in last else 0.003)  # crawl: slow enough to type while it streams
             return done(50)
         if last == "md":
             for i in range(0, len(MD), 4):
