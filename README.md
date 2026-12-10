@@ -5,9 +5,11 @@ Chat with a local Ollama model that can use tools from MCP servers. To install a
 
 - `web` (`servers/web.py`): `web_search`, and `web_fetch` for pages and PDFs. Search uses DuckDuckGo; when it
   blocks automated searches (its bot check, which can last hours, and is common behind a company VPN, whose one
-  address many people share) or finds nothing, DuckDuckGo Lite, then Brave Search, then Bing. Results that
-  don't mention the search's words (Bing answers some searches with unrelated pages) come with a note, so the
-  model doesn't take them for "it doesn't exist". Or
+  address many people share), finds nothing or answers with pages that don't mention the search's words,
+  DuckDuckGo Lite, then Brave Search, then Bing, then Wikipedia's own search (only articles, but it answered
+  behind the company VPN when the others didn't; Wikipedia gets a program's name, as its robot policy asks).
+  If none has matching results, the first ones found come with a note, so the model doesn't take them for
+  "it doesn't exist". Or
   Ollama's web search API when `OLLAMA_API_KEY` is set (a free key from https://ollama.com/settings/keys;
   searches then go to ollama.com, and DuckDuckGo is the fallback). Put `export OLLAMA_API_KEY=...` in
   `~/.zshrc` to use it. When a site blocks simple readers with a bot check, or a page needs JavaScript,

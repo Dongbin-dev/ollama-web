@@ -642,11 +642,14 @@ def web_search_falls_back_when_blocked():
     go = ('<p>The link you followed is sending you to <strong class="host">www.recreation.gov</strong>: <a class='
           '"destination svelte-12edz7s" href="https://www.recreation.gov/camping/poi/261829">https://www.recreation'
           '.gov/camping/poi/261829</a></p>')
-    pages = {"ddg": blocked, "lite": blocked, "brave": "<html></html>", "go": go, "bing": bing}
+    nothing = '{"batchcomplete": "", "query": {"searchinfo": {"totalhits": 0}, "search": []}}'
+    pages = {"ddg": blocked, "lite": blocked, "brave": "<html></html>", "go": go, "bing": bing, "wiki": nothing}
 
     def page(url):
-        return pages["lite" if "lite.duckduckgo" in url else "ddg" if "duckduckgo" in url else
-                     "go" if "brave.com/go/" in url else "brave" if "brave.com" in url else "bing"]
+        found = pages["lite" if "lite.duckduckgo" in url else "ddg" if "duckduckgo" in url else
+                      "go" if "brave.com/go/" in url else "brave" if "brave.com" in url else
+                      "wiki" if "wikipedia.org" in url else "bing"]
+        return found(url) if callable(found) else found
 
     old = web.http_get, web.page_text, sys.stderr
     web.http_get = lambda url, data=None, timeout=20: page(url)
@@ -671,17 +674,59 @@ def web_search_falls_back_when_blocked():
         out = web.web_search("Lyons Gulch Recreation Site")
         check(out == "1. Lyons Gulch Boat Launch | BLM\nhttps://www.blm.gov/lyons\nLyons Gulch Recreation Site is "
                      "3.8 miles up", f"DuckDuckGo Lite's before Brave's: {out!r}")
-        pages.update(lite=blocked, brave="<html></html>", bing="<html><body>No results</body></html>")
+        # Behind the company VPN (2026-12-09): both DuckDuckGo pages blocked, Brave "too many requests", Bing
+        # unrelated pages. Unrelated pages don't end the search: Wikipedia's own search comes last, and a long
+        # query it finds nothing for goes again with any of its words.
+        hit = ('{"query": {"search": [{"ns": 0, "title": "Octane rating", "snippet": "regular <span class='
+               '\\"searchmatch\\">octane</span> is 85 at high altitude"}]}}')
+        pages.update(lite=blocked, brave="<html></html>", wiki=lambda url: hit if "+OR+" in url else nothing)
+        log.truncate(0)
+        out = web.web_search("Salt Lake City 85 octane gasoline altitude")
+        check(out == "1. Octane rating\nhttps://en.wikipedia.org/wiki/Octane_rating\nregular octane is 85 at high "
+                     "altitude", f"Wikipedia's article after Bing's unrelated pages: {out!r}")
+        check("searched with Wikipedia" in log.getvalue(), f"logged: {log.getvalue()!r}")
+        refused = iter([True])
+        def busy(url):  # Wikipedia's "too many requests" from a shared address: it waits, then asks once more
+            if next(refused, False):
+                raise web.RateLimited(f"{url}: HTTP Error 429: Too Many Requests")
+            return hit
+        pages["wiki"], web.WIKI_RETRY_SECONDS = busy, 0
+        check(web.web_search("octane altitude").startswith("1. Octane rating"), "again after a 429")
+        pages.update(ddg='<a class="result__a" href="https://ddg.example/r">Detroit Lions</a>', lite=lite)
+        out = web.web_search("Lyons Gulch Recreation Site")
+        check(out.startswith("1. Lyons Gulch Boat Launch | BLM"), f"DuckDuckGo's unrelated pages don't end it: {out!r}")
+        pages.update(ddg=blocked, lite=blocked, brave="<html></html>", bing="<html><body>No results</body></html>",
+                     wiki=nothing)
         try:
             web.web_search("asyncio timeout")
             raise AssertionError("no error when all fail")
         except web.ToolError as e:
             check("DuckDuckGo is blocking" in str(e) and "DuckDuckGo Lite failed" in str(e) and "Brave found nothing"
-                  in str(e) and "Bing found nothing" in str(e), f"says what each did: {e}")
+                  in str(e) and "Bing found nothing" in str(e) and "Wikipedia found nothing" in str(e),
+                  f"says what each did: {e}")
         pages["ddg"] = '<a class="result__a" href="https://ddg.example/r">From DuckDuckGo</a>'
         check("From DuckDuckGo" in web.web_search("x"), "DuckDuckGo first when it answers")
     finally:
         web.http_get, web.page_text, sys.stderr = old
+        web.WIKI_RETRY_SECONDS = 2
+
+    # Wikipedia gets a program's name, as its robot policy asks; other sites a browser's.
+    sent = []
+
+    class Reply(io.BytesIO):
+        headers = type("H", (), {"get_content_type": lambda self: "text/html", "get_content_charset": lambda self: None})()
+
+    def opened(req, timeout):
+        sent.append((req.full_url, req.get_header("User-agent")))
+        return Reply(b"<p>page</p>")
+    real, web.urllib.request.urlopen = web.urllib.request.urlopen, opened
+    try:
+        web.http_get("https://en.wikipedia.org/wiki/Utah")
+        web.http_get("https://example.com/")
+    finally:
+        web.urllib.request.urlopen = real
+    check(sent == [("https://en.wikipedia.org/wiki/Utah", web.CLIENT_UA), ("https://example.com/", web.UA)],
+          f"the names sent: {sent}")
 
 
 @test

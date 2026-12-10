@@ -2,9 +2,10 @@
 
 web_search uses Ollama's web search API when OLLAMA_API_KEY is set (a free key from
 https://ollama.com/settings/keys; queries then go to ollama.com), and DuckDuckGo otherwise or if that fails. When
-DuckDuckGo blocks automated searches (a bot check: often behind a company VPN, whose one address many people share)
-or finds nothing, it tries DuckDuckGo Lite, then Brave Search, then Bing. Results that don't mention any of the
-search's words come with a note, so the model doesn't take a failed search for "it doesn't exist".
+DuckDuckGo blocks automated searches (a bot check: often behind a company VPN, whose one address many people share),
+finds nothing or answers with pages that don't mention the search's words, it tries DuckDuckGo Lite, then Brave
+Search, then Bing, then Wikipedia's own search. If none has such results, the first ones found come with a note, so
+the model doesn't take a failed search for "it doesn't exist".
 web_fetch reads pages directly, and opens them in a real browser (Google Chrome, or Playwright's Chromium) when
 a site blocks simple readers with a bot check or the page needs JavaScript.
 """
@@ -38,6 +39,10 @@ MAX_DOWNLOAD_BYTES = 30_000_000  # PDFs larger than this aren't fetched; HTML is
 MAX_SNIPPET_CHARS = 500  # per search result; Ollama's results can carry long page extracts
 MAX_FETCH_CHARS = 5000  # pages up to this size come back whole; longer ones are cut here without a query
 BROWSER_WAIT = 15  # seconds a bot check may take to let the browser through
+# Wikipedia refuses a browser's name from an address that sends it many requests (HTTP 429, "please respect our
+# robot policy", seen behind the company VPN); its policy asks programs to name themselves, which it lets through.
+CLIENT_UA = "ollama-web/1.0 (a local chat client) Python-urllib"
+WIKI_RETRY_SECONDS = 2  # after Wikipedia's "too many requests", once
 # A bot check's page (e.g. Cloudflare's "Just a moment..."), told apart from a real page by its title.
 BOT_CHECK = re.compile(r"<title>[^<]*(just a moment|attention required|are you a robot|verify you are human|"
                        r"access denied|pardon our interruption)[^<]*</title>", re.IGNORECASE)
@@ -68,6 +73,10 @@ class BotCheck(ToolError):
     """The site answered with a bot check instead of the page (only a real browser gets through)."""
 
 
+class RateLimited(ToolError):
+    """The site refused for now: too many requests (HTTP 429), e.g. from a company VPN's shared address."""
+
+
 def is_bot_check(html):
     return len(html) < 200_000 and bool(BOT_CHECK.search(html[:20_000]))
 
@@ -75,7 +84,9 @@ def is_bot_check(html):
 def http_fetch(url, data=None, timeout=20):
     """(body bytes, content type, charset) of url; bodies over MAX_DOWNLOAD_BYTES are cut there."""
     try:
-        req = urllib.request.Request(ascii_url(url), data=data, headers={"User-Agent": UA})
+        host = urllib.parse.urlsplit(url).hostname or ""
+        ua = CLIENT_UA if host.endswith((".wikipedia.org", ".wikimedia.org")) else UA
+        req = urllib.request.Request(ascii_url(url), data=data, headers={"User-Agent": ua})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(MAX_DOWNLOAD_BYTES + 1)
             return body, resp.headers.get_content_type(), resp.headers.get_content_charset() or "utf-8"
@@ -87,6 +98,8 @@ def http_fetch(url, data=None, timeout=20):
                 body = ""
         if e.code in (403, 429, 503) and is_bot_check(body):
             raise BotCheck(f"{url}: the site blocks simple readers with a bot check (HTTP {e.code})") from e
+        if e.code == 429:
+            raise RateLimited(f"{url}: {e}") from e
         raise ToolError(f"{url}: {e}") from e
     # URLError, timeouts, an address it can't send (ValueError), a reply cut off (HTTPException). ToolError passes
     # the message to the model; anything else reaches it only as "Error executing tool".
@@ -236,32 +249,62 @@ def brave_target(url):
     return html.unescape(found.group(1))
 
 
+def wikipedia_search(query, max_results):
+    """Wikipedia's own search, which answered behind the company VPN when the search engines didn't (2026-12-09):
+    only encyclopedia articles, so it comes last. A query in Chinese or Japanese searches that language's Wikipedia.
+    It wants every word in an article, so a long query that finds nothing is tried again with any of its words."""
+    lang = "ja" if re.search(r"[\u3040-\u30ff]", query) else "zh" if re.search(r"[\u4e00-\u9fff]", query) else "en"
+    words = [w for w in re.findall(r"\w+", query) if w.lower() not in STOPWORDS]
+    hits = []
+    for text in dict.fromkeys([query, " OR ".join(words)]) if len(words) > 1 else [query]:
+        url = f"https://{lang}.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+            {"action": "query", "list": "search", "format": "json", "srlimit": max(1, min(max_results, 10)),
+             "srsearch": text})
+        try:
+            page = http_get(url)
+        except RateLimited:
+            time.sleep(WIKI_RETRY_SECONDS)
+            page = http_get(url)
+        try:
+            hits = json.loads(page)["query"]["search"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise ToolError(f"Wikipedia's search answered with something else ({type(e).__name__})") from e
+        if hits:
+            break
+    article = f"https://{lang}.wikipedia.org/wiki/"
+    return [{"title": h["title"], "url": article + urllib.parse.quote(h["title"].replace(" ", "_")),
+             "snippet": html.unescape(re.sub(r"<[^>]*>", "", h.get("snippet", "")))} for h in hits[:max_results]]
+
+
 SEARCHES = (("DuckDuckGo Lite", lambda q, n: duckduckgo_search(q, n, lite=True)), ("Brave", brave_search),
-            ("Bing", bing_search))  # in this order when DuckDuckGo blocks the search or finds nothing
+            ("Bing", bing_search), ("Wikipedia", wikipedia_search))  # in this order when DuckDuckGo's won't do
 
 
 def free_search(query, max_results):
-    """DuckDuckGo's results, or the first of SEARCHES with any when it blocks the search or finds nothing."""
+    """DuckDuckGo's results, or else the first of SEARCHES' that mention the search's words: the next one is tried
+    when one blocks the search, finds nothing or answers with unrelated pages (as Bing does behind the company
+    VPN). If none mention them, the first results found; web_search marks them as unrelated."""
     try:
         results, blocked = duckduckgo_search(query, max_results), None
     except ToolError as e:  # its bot check, or it can't be reached
         results, blocked = [], e
-    if results:
+    if results and not off_topic(query, results):
         return results
-    problems = []
+    unrelated, problems = results, ["DuckDuckGo's results were unrelated"] if results else []
     for name, search in SEARCHES:
         try:
             results = search(query, max_results)
         except ToolError as e:
             problems.append(f"{name} failed ({e})")
             continue
-        if results:
-            if blocked:
-                print(f"{blocked}; searched with {name}", file=sys.stderr)  # in ollama-web's logs/web.log
+        if results and not off_topic(query, results):
+            if blocked or problems:  # in ollama-web's logs/web.log
+                print(f"{blocked or problems[0]}; searched with {name}", file=sys.stderr)
             return results
-        problems.append(f"{name} found nothing")
-    if not blocked:
-        return []
+        problems.append(f"{name}'s results were unrelated" if results else f"{name} found nothing")
+        unrelated = unrelated or results
+    if unrelated or not blocked:
+        return unrelated
     hint = "" if OLLAMA_API_KEY else (" (with a free ollama.com API key in OLLAMA_API_KEY, searches use Ollama's "
                                       "web search instead)")
     raise ToolError(f"Search is unavailable for now: {blocked}; {', '.join(problems)}{hint}")
