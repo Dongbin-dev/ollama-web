@@ -84,10 +84,10 @@ else echo "+ add to ~/.zshrc: $line"; [ -n "$dry" ] || printf '\n# Local Ollama 
 # Creates .venv and installs requirements.txt on the first run.
 run "$dir/ollama-web" --help >/dev/null
 
-# Pages that need JavaScript or block simple readers open in a real browser: Google Chrome if installed,
-# else Playwright's own Chromium (~200 MB download).
-if [ -d "/Applications/Google Chrome.app" ]; then echo "Browser for web pages: Google Chrome"
-else run "$dir/.venv/bin/playwright" install chromium; fi
+# Pages that need JavaScript or block simple readers open in Playwright's own Chromium (~200 MB; Google Chrome can't
+# stand in on a company laptop whose settings stop programs from controlling it). The launcher installs it again when
+# requirements.txt changes Playwright's version; this is for a .venv made before it did.
+run "$dir/.venv/bin/playwright" install --only-shell chromium
 
 # The model's diagrams of boxes and arrows are laid out by Graphviz (without it, it draws them as SVG).
 if command -v dot >/dev/null; then echo "Graphviz: already installed"

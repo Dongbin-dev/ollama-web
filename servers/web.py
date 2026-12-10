@@ -6,17 +6,19 @@ DuckDuckGo blocks automated searches (a bot check: often behind a company VPN, w
 finds nothing or answers with pages that don't mention the search's words, it tries DuckDuckGo Lite, then Brave
 Search, then Bing, then Wikipedia's own search. If none has such results, the first ones found come with a note, so
 the model doesn't take a failed search for "it doesn't exist".
-web_fetch reads pages directly, and opens them in a real browser (Google Chrome, or Playwright's Chromium) when
+web_fetch reads pages directly, and opens them in a real browser (Playwright's Chromium, or Google Chrome) when
 a site blocks simple readers with a bot check or the page needs JavaScript.
 """
 
 import base64
 import contextlib
+import getpass
 import html
 import http.client
 import json
 import math
 import os
+import plistlib
 import re
 import sys
 import time
@@ -25,6 +27,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Annotated
 
 from documents import pdf_text
@@ -39,6 +42,11 @@ MAX_DOWNLOAD_BYTES = 30_000_000  # PDFs larger than this aren't fetched; HTML is
 MAX_SNIPPET_CHARS = 500  # per search result; Ollama's results can carry long page extracts
 MAX_FETCH_CHARS = 5000  # pages up to this size come back whole; longer ones are cut here without a query
 BROWSER_WAIT = 15  # seconds a bot check may take to let the browser through
+# A company can turn off programs' control of Google Chrome (policy RemoteDebuggingAllowed: false, as on the
+# Pinterest laptops, 2026-12-09), which is how Playwright drives it: Chrome then never answers and the launch times out
+# after 30 s. Playwright's own Chromium (Chrome for Testing) isn't under that policy.
+CHROME_POLICIES = (Path("/Library/Managed Preferences/com.google.Chrome.plist"),
+                   Path("/Library/Managed Preferences") / getpass.getuser() / "com.google.Chrome.plist")
 # Wikipedia refuses a browser's name from an address that sends it many requests (HTTP 429, "please respect our
 # robot policy", seen behind the company VPN); its policy asks programs to name themselves, which it lets through.
 CLIENT_UA = "ollama-web/1.0 (a local chat client) Python-urllib"
@@ -543,12 +551,25 @@ def web_fetch(
 _no_browser = ""  # why no browser could start, once that happened
 
 
+def chrome_blocked():
+    """Whether the company's settings for Google Chrome stop programs from controlling it (see CHROME_POLICIES)."""
+    for path in CHROME_POLICIES:
+        try:
+            with path.open("rb") as f:
+                if plistlib.load(f).get("RemoteDebuggingAllowed") is False:
+                    return True
+        except (OSError, ValueError, AttributeError):  # no such policy file, or not a plist of settings
+            pass
+    return False
+
+
 def browser_html(url):
     """The page's HTML after a real browser has run it, for pages that need JavaScript or block simple readers.
 
-    Uses Google Chrome if it's installed, else Playwright's own Chromium (.venv/bin/playwright install chromium),
-    with a fresh profile each time: none of your logins or cookies. If neither starts, later pages don't try again
-    (a try can take 30 s) until ollama-web starts again.
+    Uses Playwright's own Chromium (made for this Playwright version: .venv/bin/playwright install --only-shell
+    chromium), else Google Chrome if the company's settings let programs control it, with a fresh profile each
+    time: none of your logins or cookies. If neither starts, later pages don't try again (a try can take 30 s) until
+    ollama-web starts again.
     """
     global _no_browser
     if _no_browser:
@@ -560,7 +581,10 @@ def browser_html(url):
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
     with sync_playwright() as p:
         browser, problems = None, []
-        for channel, name in (("chrome", "Google Chrome"), (None, "Playwright's Chromium")):
+        for channel, name in ((None, "Playwright's Chromium"), ("chrome", "Google Chrome")):
+            if channel == "chrome" and chrome_blocked():
+                problems.append("Google Chrome: the company's settings don't let programs control it")
+                continue
             try:
                 browser = p.chromium.launch(channel=channel, headless=True, timeout=30_000,
                                             args=["--disable-blink-features=AutomationControlled"],
@@ -570,8 +594,8 @@ def browser_html(url):
                 first = str(e).splitlines()[0].removeprefix("BrowserType.launch: ").rstrip(".")
                 problems.append(f"{name}: {'not installed' if 'xecutable doesn' in first else first}")
         if not browser:
-            _no_browser = (f"no browser could start ({'; '.join(problems)}). Install Google Chrome, or run "
-                           ".venv/bin/playwright install chromium, then start ollama-web again")
+            _no_browser = (f"no browser could start ({'; '.join(problems)}). Run .venv/bin/playwright install "
+                           "--only-shell chromium, then start ollama-web again")
             raise ToolError(_no_browser)
         try:
             # Headless Chrome names itself "HeadlessChrome", which bot checks refuse; say what it is instead.

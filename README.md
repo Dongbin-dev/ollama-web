@@ -13,9 +13,10 @@ Chat with a local Ollama model that can use tools from MCP servers. To install a
   Ollama's web search API when `OLLAMA_API_KEY` is set (a free key from https://ollama.com/settings/keys;
   searches then go to ollama.com, and DuckDuckGo is the fallback). Put `export OLLAMA_API_KEY=...` in
   `~/.zshrc` to use it. When a site blocks simple readers with a bot check, or a page needs JavaScript,
-  `web_fetch` opens it in a real browser out of sight: Google Chrome if installed, else Playwright's
-  Chromium (`.venv/bin/playwright install chromium`, ~200 MB), with a fresh profile each time, so none
-  of your logins or cookies. Some bot checks still refuse it. If neither browser starts, later pages don't
+  `web_fetch` opens it in a real browser out of sight: Playwright's Chromium (~200 MB; the launcher and
+  `install.sh` install it), else Google Chrome, with a fresh profile each time, so none of your logins or
+  cookies. Chrome is skipped when the company's settings stop programs from controlling it
+  (`RemoteDebuggingAllowed`, as on Pinterest laptops: it would time out). Some bot checks still refuse it. If neither browser starts, later pages don't
   try again (each try can take 30 s) until ollama-web starts again. Addresses as browsers show them, with
   spaces or Chinese in them, work too.
 - `github` (`servers/github.py`): read-only pull requests through the GitHub CLI and your own sign-in
@@ -117,15 +118,16 @@ isn't installed, startup says so and lists the installed ones.
   The app is needed because a program in a terminal counts as the terminal app, and Emacs.app can't be given
   the microphone. If it hears nothing, check System Settings > Sound > Input; if macOS said no, allow it in
   System Settings > Privacy & Security > Microphone.
-- Thinking is `xhigh` by default: the model thinks the most at every step, the slowest and most careful
-  level (Artificial Analysis's index scores qwen4 35B-A3B 25 at xhigh, and qwen3.8 27B 20.1 at xhigh, 17.5 at
-  medium, 15.7 at low and 10.0 without thinking). **Shift+→ / Shift+←** at the prompt give more or less thinking for that chat (off,
-  auto, low, medium, xhigh); `/think LEVEL` sets it for this chat and later ones (kept in
-  `~/.ollama_web/settings.json`), and `--think LEVEL` for one session. A model without a level (e.g. no
-  xhigh) uses its default one. `auto` thinks for the first step of a message that looks hard (errors, code,
-  "why", math, design), and in long tool chains only at the steps that decide most (~2,500 tokens, a few
-  minutes in a long chat, each time). `/retry` answers your last message again; `/retry think` does it with
-  the most thinking.
+- Thinking is `xhigh` by default: the model thinks a lot at every step (Artificial Analysis's index scores qwen4
+  35B-A3B 25 at xhigh, and qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at low and 10.0 without thinking; it has
+  no score for qwen4's `max`). **Shift+→ / Shift+←** at the prompt give more or less thinking for that chat: off,
+  auto, then the model's own levels (qwen4: low, medium, high, xhigh, max; qwen3.8: low, medium, xhigh).
+  `/think LEVEL` sets it for this chat and later ones (kept in `~/.ollama_web/settings.json`), and `--think LEVEL` for one
+  session; `/think` alone lists the model's levels. `on` is the model's own default level (qwen4: high). A model
+  without a level (e.g. no max) uses its default one. `auto` thinks for the first step of a message that looks hard
+  (errors, code, "why", math, design), and in long tool chains only at the steps that decide most (~2,500 tokens, a
+  few minutes in a long chat, each time). `/retry` answers your last message again; `/retry think` does it with the
+  most thinking (qwen4: max).
 - The thinking itself isn't shown: a grey `▸ thinking 5s` line while the model thinks becomes
   `▸ thought for 12s` before its answer or tool call. **Ctrl-O** at the prompt shows the last answer's
   thinking, in grey. In `M-x ollama-web` a click on a `▸ thought for` line shows that step's thinking in a
@@ -235,8 +237,8 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
 ## Setup, Emacs, tests
 
 - `./pack.sh` packs the project for another Mac (`~/Desktop/ollama-web.tgz`), and `./install.sh` sets up a
-  new Mac: Homebrew, the Ollama app, Python 3.10+, the model, a browser for web pages (Chrome, or
-  Playwright's Chromium), the GitHub CLI, Graphviz for diagrams, voice (`voice.py setup`: the speech model and
+  new Mac: Homebrew, the Ollama app, Python 3.10+, the model, a browser for web pages (Playwright's
+  Chromium), the GitHub CLI, Graphviz for diagrams, voice (`voice.py setup`: the speech model and
   the microphone app), the `ollama-web` alias, and `M-x ollama-web` in Emacs's `init.el`; it says where to get
   Claude Code (for `/claude`) when neither `claude` nor `ai-sandbox` is there
   (`./install.sh --dry-run` shows what it would do; `./install.sh qwen3.5:9b` for a 16 GB laptop,

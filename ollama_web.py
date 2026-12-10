@@ -8,7 +8,7 @@ Add "disabled": true to keep a server configured but off, and "inheritEnv": true
 server your full environment instead of the SDK's safe subset. Stdio servers start in the config
 file's directory, so relative paths resolve against it. ${VAR} in args/env/headers expands.
 
-Usage: ollama-web [--model qwen4:35b-a3b-nvfp4] [--think auto|off|on|low|medium|xhigh] [--keepalive 30m]
+Usage: ollama-web [--model qwen4:35b-a3b-nvfp4] [--think auto|off|on|low|medium|high|xhigh|max] [--keepalive 30m]
                   [--config mcp.json] [--yes | --dangerously-skip-permissions] [--resume [ID]] [--verbose]
                   [prompt]
 """
@@ -763,7 +763,7 @@ class ModelConfig:
 
     name: str
     tools: list  # tool definitions; empty for a model that can't call tools
-    think: object  # False, True or "low"/"medium"/"xhigh"
+    think: object  # False, True or a level: "low", "medium", "high", "xhigh", "max"
     vision: bool  # False: images are left out of requests
     keepalive: object
     num_ctx: int
@@ -1819,17 +1819,16 @@ what such things usually have.
 are, say what was wrong; if not, keep your answer and show why. Don't change an answer only because they objected.
 - Answer exactly what the user asked, briefly. Don't add advice, options or topics they didn't ask for."""
 
-# The model's thinking levels (`ollama show`): True is its default (qwen4's high, qwen3.8's medium). low/xhigh add
-# a system line.
-THINK_LEVELS = {"off": False, "false": False, "on": True, "true": True, "low": "low", "medium": "medium", "xhigh": "xhigh",
+# The model's thinking levels (`ollama show`: qwen4 has low, medium, high, xhigh and max; qwen3.8 low, medium and
+# xhigh): True is its default (qwen4's high, qwen3.8's medium). A level can change the prompt's start (Ollama's
+# renderer for the model decides).
+THINK_LEVELS = {"off": False, "false": False, "on": True, "true": True, "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "xhigh", "max": "max",
                 "auto": "auto"}  # auto: on at the steps that decide most, see answer() and looks_hard()
 
-
-# Shift+←/→ at the prompt step through these, from fastest to most careful (like Claude Code's effort keys).
-THINK_ORDER = ["off", "auto", "low", "medium", "xhigh"]
 # The default when /think hasn't chosen one: Artificial Analysis's index scores qwen4 35B-A3B 25 at xhigh, and
-# qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at low and 10.0 without thinking (2026-12). It is the slowest:
-# every step thinks the most.
+# qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at low and 10.0 without thinking (2026-12); it has no score for
+# qwen4's max. Every step thinks a lot; only max thinks more.
 DEFAULT_THINK = "xhigh"
 
 
@@ -1864,8 +1863,8 @@ the conversation's language. Don't call tools."""
 
 EXIT_COMMANDS = ("/bye", "/exit", "/quit")
 COMMANDS = {  # name -> (arguments, what it does)
-    "/think": ("[off|auto|low|medium|xhigh]", "how much the model thinks: more is slower and more careful (default "
-               "xhigh); kept for later chats. Shift+←/→ change it for this chat"),
+    "/think": ("[off|auto|LEVEL]", "how much the model thinks (/think alone lists its levels): more is slower and "
+               "more careful (default xhigh); kept for later chats. Shift+←/→ change it for this chat"),
     "/retry": ("[think]", "answer your last message again (think: with the most thinking)"),
     "/claude": ("[on|off|new|resume ID] [TASK]", "have Claude Code do TASK in ~/code; /claude on sends every "
                 "message to it; resume ID continues one of your Claude Code sessions"),
@@ -2147,6 +2146,12 @@ class Chat:
     def think_label(self):
         return "auto" if self.auto_think else think_label(self.cfg.think, self.default_level)
 
+    def think_order(self):
+        """What Shift+←/→ step through, from fastest to most careful (like Claude Code's effort keys): off, auto,
+        then the model's own levels (qwen4: low, medium, high, xhigh, max), or on if Ollama doesn't list them."""
+        named = [level for level in self.levels or [] if isinstance(level, str)]
+        return ["off", "auto", *(named if self.default_level in named else ["on"])]
+
     def set_think(self, level):
         """level: a THINK_LEVELS name."""
         self.auto_think = level == "auto"
@@ -2168,10 +2173,12 @@ class Chat:
         if not self._can("thinking"):
             print(f"{DIM}[{self.cfg.name} can't think]{RESET}")
             return
-        now = "auto" if self.auto_think else {False: "off", True: "medium"}.get(self.cfg.think, self.cfg.think)
-        i = min(max(THINK_ORDER.index(now) + step, 0), len(THINK_ORDER) - 1)
-        self.set_think(THINK_ORDER[i])
-        end = {0: ": the fastest", len(THINK_ORDER) - 1: ": the most careful"}.get(i, "")
+        order = self.think_order()
+        on = self.default_level if self.default_level in order else "on"
+        now = "auto" if self.auto_think else {False: "off", True: on}.get(self.cfg.think, self.cfg.think)
+        i = min(max(order.index(now) + step, 0), len(order) - 1)
+        self.set_think(order[i])
+        end = {0: ": the fastest", len(order) - 1: ": the most careful"}.get(i, "")
         print(f"{DIM}[thinking {self.think_label()}{end}, for this chat (Shift+←/→; /think keeps one)]{RESET}")
         self._warm_up_soon()
 
@@ -2217,8 +2224,8 @@ class Chat:
         self._warming.append(thread)
 
     def _warm_up_soon(self, delay=1.0):
-        """Warm up once Shift+←/→ have stopped for a moment: low and xhigh change the prompt start, so each level
-        pressed through would re-read the chat. Requests wait for it, as for warm_up."""
+        """Warm up once Shift+←/→ have stopped for a moment: a level can change the prompt start, so each
+        level pressed through would re-read the chat. Requests wait for it, as for warm_up."""
         with self._warm_lock:
             self._warm_at = time.monotonic() + delay
             if self._warm_soon:
@@ -2586,7 +2593,7 @@ class Chat:
         print(f"{DIM}[answering again: {shorten(message['content'], 80)}]{RESET}")
         think, auto = self.cfg.think, self.auto_think
         if arg == "think":
-            self.cfg.think, self.auto_think = ("xhigh" if "xhigh" in (self.levels or []) else True), False
+            self.set_think(self.think_order()[-1])  # the most careful level (qwen4: max)
         try:
             return self._answer(message)
         except BaseException:
@@ -2872,11 +2879,11 @@ class Chat:
         elif cmd == "/think":
             level = arg.lower()
             if not level:
-                print(f"{DIM}[thinking {self.think_label()}] /think off|auto|low|medium|xhigh changes it, also for "
-                      f"later chats; Shift+←/→ at the prompt, for this chat{RESET}")
+                print(f"{DIM}[thinking {self.think_label()}] /think {'|'.join(self.think_order())} changes it, also "
+                      f"for later chats; Shift+←/→ at the prompt, for this chat{RESET}")
                 return
             if level not in THINK_LEVELS:
-                print("usage: /think [off|auto|low|medium|xhigh]")
+                print(f"usage: /think [{'|'.join(self.think_order())}]")
                 return
             if THINK_LEVELS[level] and not self._can("thinking"):
                 print(f"{self.cfg.name} can't think; /model lists models that might.")
@@ -2884,7 +2891,7 @@ class Chat:
             self.set_think(level)
             save_setting("think", level)
             print(f"{DIM}[thinking {self.think_label()}, also in later chats]{RESET}")
-            self.warm_up()  # low/xhigh change the prompt start, so cache the new one while the user types
+            self.warm_up()  # the level can change the prompt start, so cache the new one while the user types
         elif cmd == "/model":
             self.switch_model(arg)
         elif cmd == "/context":
@@ -3189,8 +3196,9 @@ def main():
                     help="Continue the saved chat with this ID (or the first 8 characters of it), or without one your "
                          "most recent chat. /resume in the chat lists them")
     ap.add_argument("--think", choices=list(THINK_LEVELS),
-                    help="Thinking for this session: xhigh (the default, or what /think chose last: every step, the "
-                         "slowest and most careful), medium (on), low, off (fastest), or auto (for the first step of "
+                    help="Thinking for this session: xhigh (the default, or what /think chose last: every step "
+                         "thinks a lot), max (the most, slowest), high, medium, low (the model's own levels; on is its "
+                         "default one, high for qwen4), off (fastest), or auto (for the first step of "
                          "questions that look hard, before the first file change and at the checks in long tool "
                          "chains)")
     ap.add_argument("--keepalive", default="30m", help="How long the model stays loaded after a request (default 30m, -1 = forever)")

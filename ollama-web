@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs ollama_web.py with this project's virtualenv, creating it on first use and
-# installing requirements.txt again whenever it changes.
+# installing requirements.txt again whenever it changes, with the browser for web pages.
 dir=$(dirname "$(realpath "$0")")
 if [ ! -x "$dir/.venv/bin/python" ]; then
   # The packages need Python 3.10+, and macOS's own python3 is 3.9: take the newest one found.
@@ -20,6 +20,11 @@ if [ ! -x "$dir/.venv/bin/python" ]; then
 fi
 stamp="$dir/.venv/.requirements-installed"
 if [ ! -f "$stamp" ] || [ "$dir/requirements.txt" -nt "$stamp" ]; then
-  "$dir/.venv/bin/pip" install -q --disable-pip-version-check -r "$dir/requirements.txt" && touch "$stamp" || exit 1
+  "$dir/.venv/bin/pip" install -q --disable-pip-version-check -r "$dir/requirements.txt" || exit 1
+  # Playwright's own Chromium, made for its version (a new version needs its own: ~200 MB, once). Google Chrome
+  # can't stand in on a company laptop whose settings stop programs from controlling it.
+  "$dir/.venv/bin/playwright" install --only-shell chromium ||
+    echo "ollama-web: couldn't get the browser for web pages; pages that need one won't open" >&2
+  touch "$stamp"
 fi
 exec "$dir/.venv/bin/python" "$dir/ollama_web.py" "$@"

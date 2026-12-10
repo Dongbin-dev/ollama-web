@@ -56,8 +56,9 @@ To get a new version after a change, quit with `/bye` and open it again. The fir
 - **Ctrl-C** clears the line, or stops an answer (in Emacs vterm: `C-c C-c`).
 - **While it answers**, type your next message and press Enter: it waits in a grey line under the answer, and
   the model reads it after its current step (it can change course). Ctrl-C brings it back to the prompt, unsent.
-- **Shift+→ / Shift+←** give the model more or less thinking for this chat: off, auto, low, medium, xhigh.
-  It starts at xhigh, the most careful and the slowest; `/think LEVEL` changes where later chats start.
+- **Shift+→ / Shift+←** give the model more or less thinking for this chat: off, auto, low, medium, high,
+  xhigh, max. It starts at xhigh; max is the most careful and the slowest. `/think LEVEL` changes where later
+  chats start.
 - The model's thinking shows as one grey line, `▸ thought for 12s`. **Ctrl-O** shows the last answer's
   thinking. In `M-x ollama-web`, **click** the line to read that thinking beside the chat (`q` closes it), or
   press `C-c C-o`.
@@ -93,8 +94,8 @@ Type `/help` in the chat for this list.
 |---|---|
 | `/voice` | say your message (or hold F5) |
 | `/speak on\|voice\|off` | read answers aloud: every one, only those to spoken questions, or none |
-| `/retry [think]` | answer your last message again (`think`: with the most thinking) |
-| `/think off\|auto\|low\|medium\|xhigh` | how much the model thinks, for this chat and later ones; `xhigh` (default) is the slowest and most careful |
+| `/retry [think]` | answer your last message again (`think`: with the most thinking, max) |
+| `/think off\|auto\|low\|medium\|high\|xhigh\|max` | how much the model thinks, for this chat and later ones; `xhigh` is the default, `max` the slowest and most careful |
 | `/copy [code]` | copy the last answer, or its last code block |
 | `/undo` | take back the last file change the model made |
 | `/resume [N\|ID\|WORD]` | list saved chats, search them, or continue one |

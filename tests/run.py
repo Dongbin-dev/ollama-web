@@ -757,8 +757,9 @@ def web_addresses_with_spaces_and_other_letters():
 
 @test
 def a_browser_that_cant_start_isnt_tried_again():
-    # Chrome timed out starting (30 s) for each page that needed it, in real chats.
-    import types, web
+    # Chrome timed out starting (30 s) for each page that needed it, in real chats: the company's settings stop
+    # programs from controlling it (RemoteDebuggingAllowed false), so Playwright's Chromium is tried first.
+    import plistlib, types, web
     launches = []
 
     class FakeError(Exception):
@@ -767,7 +768,8 @@ def a_browser_that_cant_start_isnt_tried_again():
     class Chromium:
         def launch(self, channel=None, **options):
             launches.append(channel)
-            raise FakeError("BrowserType.launch: Timeout 30000ms exceeded.")
+            raise FakeError("BrowserType.launch: Executable doesn't exist at /x/chrome-headless-shell" if channel is None
+                            else "BrowserType.launch: Timeout 30000ms exceeded.")
 
     class Playwright:
         chromium = Chromium()
@@ -778,15 +780,31 @@ def a_browser_that_cant_start_isnt_tried_again():
     fake.Error, fake.sync_playwright = FakeError, Playwright
     saved = {name: sys.modules.get(name) for name in ("playwright", "playwright.sync_api")}
     sys.modules.update({"playwright": types.ModuleType("playwright"), "playwright.sync_api": fake})
+    data, policies = fresh_dir("browser-policy"), web.CHROME_POLICIES
     try:
+        web.CHROME_POLICIES = (data / "none.plist", data / "allowed.plist")  # this Mac's own would block Chrome
+        (data / "allowed.plist").write_bytes(plistlib.dumps({"RemoteDebuggingAllowed": True}))
         for _ in range(2):
             try:
                 web.browser_html("https://example.com")
                 raise AssertionError("a browser started")
             except web.ToolError as e:
-                check("Google Chrome: Timeout 30000ms exceeded" in str(e), str(e))
-        check(launches == ["chrome", None], f"tried once, not again: {launches}")
+                check("Playwright's Chromium: not installed; Google Chrome: Timeout 30000ms exceeded" in str(e)
+                      and "playwright install --only-shell chromium" in str(e), str(e))
+        check(launches == [None, "chrome"], f"Chromium first, then Chrome; tried once, not again: {launches}")
+
+        web._no_browser, launches[:] = "", []
+        (data / "blocked.plist").write_bytes(plistlib.dumps({"RemoteDebuggingAllowed": False, "Other": 1}))
+        (data / "junk.plist").write_text("not a plist")
+        web.CHROME_POLICIES = (data / "junk.plist", data / "blocked.plist")
+        try:
+            web.browser_html("https://example.com")
+            raise AssertionError("a browser started")
+        except web.ToolError as e:
+            check("Google Chrome: the company's settings don't let programs control it" in str(e), str(e))
+        check(launches == [None], f"Chrome isn't tried when its settings block it (no 30 s wait): {launches}")
     finally:
+        web.CHROME_POLICIES = policies
         web._no_browser = ""
         for name, module in saved.items():
             if module:
@@ -1019,24 +1037,32 @@ def thinking_default_keys_and_saved_level():
                             ("and now\r", 1), ("/retry think\r", 1.2), ("/think medium\r", 0.6), BYE],
                      "--config", str(no_servers(data)), think=None)
     check("thinking xhigh." in out and think_of("hello there") == ["xhigh"], f"xhigh by default: {out[:300]}")
-    check("[thinking xhigh: the most careful, for this chat" in out and "[thinking medium, for this chat" in out
-          and "[thinking low, for this chat" in out, f"Shift+→ / Shift+← step the level: {out[-900:]}")
-    check(think_of("and now") == ["low", "xhigh"], f"the next message and /retry think use it: {think_of('and now')}")
+    check("[thinking max: the most careful, for this chat" in out and "[thinking xhigh, for this chat" in out
+          and "[thinking high, for this chat" in out, f"Shift+→ / Shift+← step the model's levels: {out[-900:]}")
+    check(think_of("and now") == ["high", "max"],
+          f"the next message uses it, /retry think the most careful level: {think_of('and now')}")
     check(warm_ups() - start == base + 1, f"one warm-up after the keys stop, not one per key: {warm_ups() - start} vs {base}")
     check(json.loads((data / "settings.json").read_text()) == {"think": "medium"}, "/think saves its level, the keys don't")
 
     _, out = session(data, [STARTUP, ("again\r", 1), ("/think\r", 0.5), BYE], "--config", str(no_servers(data)),
                      think=None)
     check("thinking medium." in out and think_of("again") == ["medium"], f"the next session uses it: {out[:300]}")
-    check("[thinking medium] /think off|auto|low|medium|xhigh changes it" in out, "/think alone shows the level")
+    check("[thinking medium] /think off|auto|low|medium|high|xhigh|max changes it" in out,
+          "/think alone shows the level and the model's levels")
     _, out = session(data, [STARTUP, ("third\r", 1), BYE], "--config", str(no_servers(data)), "--think", "off",
                      think=None)
     check(think_of("third") == [False] and json.loads((data / "settings.json").read_text()) == {"think": "medium"},
           "--think is for that session only")
     on = fresh_dir("thinking-on")
-    _, said_on = session(on, [STARTUP, ("/think on\r", 0.6), BYE], "--config", str(no_servers(on)), think=None)
+    _, said_on = session(on, [STARTUP, ("/think on\r", 0.6), (shift_right, 0.6), BYE], "--config", str(no_servers(on)),
+                         think=None)
     check("[thinking on (high), also in later chats]" in said_on and o.think_label(True) == "on",
           f"on names the model's own default level (high here, as qwen4 shows): {said_on[-400:]}")
+    check("[thinking xhigh, for this chat" in said_on, f"Shift+→ from on goes on from its level: {said_on[-400:]}")
+    orders = [o.Chat.think_order(types.SimpleNamespace(levels=levels, default_level=default)) for levels, default in
+              (([False, "low", "medium", "xhigh"], "medium"), (None, None), ([False, True], None))]
+    check(orders == [["off", "auto", "low", "medium", "xhigh"], ["off", "auto", "on"], ["off", "auto", "on"]],
+          f"each model's own levels, or on: {orders}")
 
     with contextlib.redirect_stdout(io.StringIO()) as said:
         levels = [o.Chat._level(types.SimpleNamespace(levels=None), "xhigh", "old:7b"),
