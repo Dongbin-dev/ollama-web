@@ -24,7 +24,10 @@ Replies depend on the last user message:
   drawme, drawbad    draw_diagram with an SVG (drawbad: broken XML)    drawdot   draw_diagram with a Graphviz graph
   webpic URL         show_web_picture URL                 readback   read_image of the last picture shown
   (warm-up)          pre-reading a chat with a message containing "slow-warm-up" takes 5 s
-  (compact)          summarizing a chat with a message "slow-compact" takes 4 s first
+  (compact)          summarizing a chat with a message "slow-compact" takes 4 s first; with "emptysummary" every
+                     other summary is empty (thinking only), with "nosummary" every one
+  emptystep          every other time a step with no text and no tool call (thinking that breaks off into
+                     "</tool_call>", as qwen4's), else "RETRIED OK"
   anything else      "ECHO lines=N chars=M"
 Each request is logged to LOG as JSON: model, num_ctx, tool count, tool names, think, system prompt end, messages.
 """
@@ -69,6 +72,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(200, {"capabilities": CAPS[name], "model_info": INFO.get(name, {}),
                                             **({"thinking": THINKING[name]} if name in THINKING else {})})
             return self.send_json(404, {"error": f"model '{name}' not found"})
+        if self.path == "/api/generate" or req.get("_debug_render_only"):  # these load the model too (the warm-up)
+            H.ctx[name] = req.get("options", {}).get("num_ctx") or H.ctx.get(name, 1000)
         if self.path == "/api/generate":
             LOG.write(json.dumps({"path": "generate", "model": name, "num_ctx": req.get("options", {}).get("num_ctx"),
                                   "keep_alive": req.get("keep_alive")}) + "\n"); LOG.flush()
@@ -234,6 +239,12 @@ class H(BaseHTTPRequestHandler):
             line({"message": {"role": "assistant", "content": "partial "}}); self.wfile.flush(); self.connection.shutdown(2); return
         if last.startswith("Summarize our conversation"):
             time.sleep(4 if any("slow-compact" in (m.get("content") or "") for m in msgs) else 0)  # a chat Ollama reads again
+            users = [m["content"] for m in msgs if m["role"] == "user"]
+            if "emptysummary" in users:
+                H.emptysummary = getattr(H, "emptysummary", 0) + 1
+            if "nosummary" in users or "emptysummary" in users and H.emptysummary % 2:
+                line({"message": {"role": "assistant", "content": "", "thinking": "I'll sum it up.\n</tool_call>"}})
+                return done(10)
             line({"message": {"role": "assistant", "content": f"SUMMARY of {len(msgs) - 2} messages"}}); return done(10)
         if (m := re.search(r"replay:(\S+)", last)) and msgs[-1]["role"] == "user":
             # Stream a file's text as the reply (e.g. a real answer that rendered badly), after a pause like a model's.
@@ -243,6 +254,13 @@ class H(BaseHTTPRequestHandler):
                 line({"message": {"role": "assistant", "content": text[i:i + 6]}}); self.wfile.flush()
                 time.sleep(0.02 if "crawl" in last else 0.003)  # crawl: slow enough to type while it streams
             return done(50)
+        if last == "emptystep":
+            H.emptystep = getattr(H, "emptystep", 0) + 1
+            if H.emptystep % 2:
+                line({"message": {"role": "assistant", "content": "",
+                                  "thinking": 'It shows "qu\n</parameter>\n</function>\n</tool_call>'}})
+                return done()
+            line({"message": {"role": "assistant", "content": "RETRIED OK"}}); return done()
         if last == "md":
             for i in range(0, len(MD), 4):
                 line({"message": {"role": "assistant", "content": MD[i:i + 4]}}); self.wfile.flush(); time.sleep(0.005)

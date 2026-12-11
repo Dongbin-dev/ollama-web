@@ -10,9 +10,10 @@ Chat with a local Ollama model that can use tools from MCP servers. To install a
   behind the company VPN when the others didn't; Wikipedia gets a program's name, as its robot policy asks).
   If none has matching results, the first ones found come with a note, so the model doesn't take them for
   "it doesn't exist". Or
-  Ollama's web search API when `OLLAMA_API_KEY` is set (a free key from https://ollama.com/settings/keys;
-  searches then go to ollama.com, and DuckDuckGo is the fallback). Put `export OLLAMA_API_KEY=...` in
-  `~/.zshrc` to use it. When a site blocks simple readers with a bot check, or a page needs JavaScript,
+  Ollama's web search API when `OLLAMA_API_KEY` is set (a key from https://ollama.com/settings/keys; the
+  search needs usage credits or a paid plan there; searches then go to ollama.com, and DuckDuckGo is the
+  fallback). Put `export OLLAMA_API_KEY=...` in `~/.zshrc` to use it (for `M-x ollama-web`, also
+  `(exec-path-from-shell-copy-env "OLLAMA_API_KEY")` in init.el). When a site blocks simple readers with a bot check, or a page needs JavaScript,
   `web_fetch` opens it in a real browser out of sight: Playwright's Chromium (~200 MB; the launcher and
   `install.sh` install it), else Google Chrome, with a fresh profile each time, so none of your logins or
   cookies. Chrome is skipped when the company's settings stop programs from controlling it
@@ -140,7 +141,8 @@ isn't installed, startup says so and lists the installed ones.
   asked once for the check behind each change (a test or run that would have failed without it), so it
   can't end "fixed" untested.
 - If Ollama fails mid-answer (e.g. it restarted), the chat shows the error and goes on: ↑ brings the
-  message back to send again. If tools had already run, their results are kept, so say "continue".
+  message back to send again. If tools had already run, their results are kept, so say "continue": also those of a
+  step stopped midway (Ctrl-C), whose other calls say they were stopped, so nothing runs twice unknowingly.
 - `/undo` takes back the last file change the model made in this ollama-web (if it made none, the last one
   another ollama-web made, which it says), after showing the diff; the model is told.
 - `/claude TASK` hands TASK to Claude Code in `~/code`: through `ai-sandbox claude` on a Pinterest laptop,
@@ -198,6 +200,13 @@ the model goes on with the summary's next step, building on what it marks checke
 re-checking it).
 `/compact` summarizes the chat any time (it doesn't cut first), and the model continues from the summary
 (the full chat stays in `/resume`).
+The checkpoint and the done-check count the whole request's tool calls, across compactions. If one step's results
+would fill the context past 95% (too full even to summarize), its longest ones are cut as old ones are. A tool loop
+that paused early (the model was loaded with a bigger context than asked) goes on by itself.
+A step with no text and no tool call is asked again, up to twice in a row, and isn't kept, and so is an empty
+summary: qwen4 once ended a long task that way while the user was away, its thinking broken off into tool-call tags
+(1 step in ~2,800). While the model works, the Mac doesn't go to sleep by itself (`caffeinate -i`, until the task is
+done); the display may still turn off, and closing the lid still sleeps.
 
 Cutting re-reads the chat from the first cut on (qwen4 on the M4 Pro: 89k tokens in about 2.5 minutes; qwen3.8 27B:
 ~5 minutes for 40k); it runs only where compaction would have run, and only when it frees enough room, so a chat

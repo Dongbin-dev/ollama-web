@@ -39,11 +39,21 @@ class ClaudeResult:
     error: bool
 
 
+# Where they're installed, for an Emacs started from the Dock: its PATH is only the system's.
+INSTALL_DIRS = ("/usr/local/bin", "/opt/homebrew/bin", os.path.expanduser("~/.local/bin"),
+                os.path.expanduser("~/.claude/local"))
+
+
+def find(name):
+    """The program name on PATH or where it is usually installed, or None."""
+    return shutil.which(name) or shutil.which(name, path=os.pathsep.join(INSTALL_DIRS))
+
+
 def claude_command():
     """The command line that starts Claude Code here, or None if it isn't available."""
-    if os.environ.get("AI_SANDBOX_ACTIVE") == "1" or not shutil.which("ai-sandbox"):
-        return [shutil.which("claude")] if shutil.which("claude") else None
-    return [shutil.which("ai-sandbox"), "-q", "claude"]
+    if os.environ.get("AI_SANDBOX_ACTIVE") == "1" or not find("ai-sandbox"):
+        return [find("claude")] if find("claude") else None
+    return [find("ai-sandbox"), "-q", "claude"]
 
 
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")  # a Claude Code session ID
@@ -99,7 +109,7 @@ class Conversation:
         env = {k: v for k, v in os.environ.items() if k not in CLAUDE_SESSION_ENV}
         self.errors = tempfile.TemporaryFile("w+")  # not a pipe: a full stderr pipe would stall Claude Code
         self.proc = subprocess.Popen(args, cwd=self.cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.errors, text=True, start_new_session=True)
+                                     stderr=self.errors, text=True, errors="replace", start_new_session=True)
         self.rules, self.cost = rules, 0.0
 
     def ask(self, task, rules="", on_step=None, on_text=None, on_thinking=None):
@@ -124,6 +134,8 @@ class Conversation:
                     event = json.loads(line)
                 except ValueError:
                     continue  # e.g. a line of ai-sandbox's own output
+                if not isinstance(event, dict):  # e.g. a number on a line of its own
+                    continue
                 kind = event.get("type")
                 if kind == "system" and event.get("session_id"):
                     self.session_id = event["session_id"]  # known before the answer: Ctrl-C keeps the conversation
@@ -140,7 +152,7 @@ class Conversation:
                 elif kind == "result":
                     result = event
                     break
-        except KeyboardInterrupt:
+        except BaseException:  # Ctrl-C, or a failure here: the next ask() mustn't read this turn's rest as its answer
             self.close(stop=True)
             raise
         if result is None:

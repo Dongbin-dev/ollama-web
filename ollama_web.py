@@ -15,12 +15,15 @@ Usage: ollama-web [--model qwen4:35b-a3b-nvfp4] [--think auto|off|on|low|medium|
 
 import argparse
 import asyncio
+import atexit
 import base64
 import codecs
 import concurrent.futures
+import contextlib
 import dataclasses
 import datetime
 import difflib
+import fcntl
 import functools
 import hashlib
 import http.client
@@ -33,6 +36,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import signal
 import termios
 import threading
 import time
@@ -549,16 +553,21 @@ class McpHub:
                 },
             })
 
-    def call_tools(self, calls):
-        """Run (name, arguments) calls; returns one (text, images) result per call.
+    def call_tools(self, calls, done=None):
+        """Run (name, arguments) calls; returns one (text, images) result per call. done: a list each result is
+        added to as it comes, so the ones that ran are known when the rest is stopped (Ctrl-C).
 
         Read-only tools (MCP readOnlyHint) run concurrently. If any call may change something, all
         run one at a time in order, so e.g. a second edit to a file is planned against the first's result.
         """
+        done = [] if done is None else done
         submit = lambda name, args: asyncio.run_coroutine_threadsafe(self._call(name, args), self._loop)
         if all(self.read_only.get(name) for name, _ in calls):
-            return self._wait([submit(name, args) for name, args in calls])
-        return [self._wait([submit(name, args)])[0] for name, args in calls]
+            done.extend(self._wait([submit(name, args) for name, args in calls]))
+            return done
+        for name, args in calls:
+            done.append(self._wait([submit(name, args)])[0])
+        return done
 
     def _wait(self, futures):
         """Wait for tool calls, asking the user any questions servers send meanwhile.
@@ -745,17 +754,23 @@ def size_label(tokens):
     return f"{tokens // 1024}k" if tokens % 1024 == 0 else f"{tokens:,}-token"
 
 
-def context_usage(model, stats):
-    """(tokens used, context size) after an answer, or None if Ollama doesn't report the size."""
+def context_usage(model, stats, limit=None):
+    """(tokens used, context size) after an answer, or None if Ollama doesn't report the size; with limit, that
+    size instead of asking Ollama."""
     # prompt_eval_count covers the whole conversation, cached part included (seen on MLX and llama.cpp);
     # estimated_tokens adds tool results the model hasn't read yet (answer() stopped a tool loop).
     used = max(stats.get("prompt_eval_count", 0) + stats.get("eval_count", 0), stats.get("estimated_tokens", 0))
+    limit = limit or loaded_context(model)
+    return (used, limit) if limit else None
+
+
+def loaded_context(model):
+    """The context size Ollama has model loaded with, or None (not loaded, or Ollama didn't say)."""
     name = model if ":" in model else f"{model}:latest"
     try:
-        limit = next((m["context_length"] for m in ollama_get("/api/ps")["models"] if m["name"] == name), 0)
+        return next((m["context_length"] for m in ollama_get("/api/ps")["models"] if m["name"] == name), 0) or None
     except (OllamaError, KeyError, TypeError, ValueError):
         return None
-    return (used, limit) if limit else None
 
 
 @dataclasses.dataclass
@@ -812,7 +827,7 @@ def warm_up(cfg, conversation):
         render = cfg.request(messages=messages, tools=cfg.tools, think=cfg.think, stream=False, _debug_render_only=True)
         with ollama_post("/api/chat", render) as resp:
             rendered = json.load(resp)["_debug_info"]["rendered_template"]
-        prefix = rendered[: rendered.index(marker)]
+        prefix = rendered[: rendered.rindex(marker)]  # the chat may hold the word too (e.g. this file, read)
         generate = cfg.request(prompt=prefix, raw=True, stream=False, options={"num_predict": 1})
         with ollama_post("/api/generate", generate) as resp:
             resp.read()
@@ -1269,6 +1284,19 @@ AUTO_CONTINUE = ("Continue the task from where you stopped, with the summary's n
 AUTO_CONTINUE_SHORTENED = ("Continue the task from where you stopped. (To make room, the chat's old tool results were "
                            "just cut and your thinking at its older steps removed; the rest is word for word. Pick up "
                            "where you left off.)")
+# A step with no text and no tool call is asked again, up to twice in a row, and so is an empty summary (compact):
+# qwen4 once ended a long task (2026-12-10, the user away for 2.5 hours) with an 11-token step whose thinking broke
+# off into "</parameter></function></tool_call>". That was 1 step in 2,847 in the saved chats; at temperature 1 the
+# next try differs.
+EMPTY_RETRIES = 2
+# The result of a call stopped midway (Ctrl-C, or the helper's model failed), kept with the ones that finished so on
+# "continue" the model knows what ran and nothing runs twice.
+STOPPED_CALL = ("[ollama-web: stopped before this call finished (Ctrl-C or an error), so it may have run in part, or "
+                "not at all. Check before you run it again.]")
+# With a step's results the chat would leave no room even to summarize it (Ollama silently drops the start of a chat
+# past the context), so the step's long results are cut, as old ones are.
+OVERFLOW_AT = 0.95
+CONTINUE = "Continue the task from where you stopped."  # the chat had room after all (check_context)
 CHECKPOINT_EVERY = 25  # tool calls in one answer after which the model is asked to sum up what it knows
 CHECKPOINT = ("\n\n[ollama-web: {n} tool calls since the user's last message. Before the next one, tell the user "
               "in 2-4 lines what you now think, the file:line or tool result behind each part, and what is still "
@@ -1481,7 +1509,7 @@ def run_update_plan(chat, args):
 
 def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tools_off=False, think_first=False,
            think_at_checks=False, local_tools=None, prefix="", max_tools=None, stop_at=None, on_text=None,
-           on_thought=None, take_queued=None, plan=None):
+           on_thought=None, take_queued=None, plan=None, task=None):
     """Run model turns until it stops calling tools; prints output as it streams.
 
     local_tools: ollama-web's own tools (name -> function(args) -> text, or (text, base64 images)), run instead
@@ -1494,6 +1522,9 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     take_queued: returns the user messages queued while the model worked (Chat._take_queued); they follow a
     tool step's results, so the model reads them before it goes on (and can change course).
     plan: returns the task's plan (Chat.plan, kept by update_plan); the checkpoint shows it (PLAN_CHECK).
+    task: what this request has done so far (tool calls, a file changed, ...; Chat.task), kept across the answers of
+    one request (after_answer's auto-continues), so the checkpoint comes every CHECKPOINT_EVERY calls of the task
+    and the done-check covers its changes. Updated in place.
     max_tools: at most this many tool calls. A call past it gets "tools are off" back (the tool list stays
     unchanged, so the cache stays) and the answer ends at once with "stopped_for_tools", so the caller can ask
     for the answer: a model that wants more tools rarely writes one by itself (a helper asked twice more).
@@ -1502,7 +1533,8 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     tool calls it is asked what it now knows. When the model stops calling tools after it changed files, it is
     asked once for the check behind each change (DONE_CHECK), so it can't end "fixed" untested. think_at_checks:
     think for those turns (and with think_first, for the first one), not for every step of a long chain of tool
-    calls, which would take far longer.
+    calls, which would take far longer. A step with no text and no tool call is asked again, up to EMPTY_RETRIES
+    times in a row, and isn't kept.
 
     Returns the last turn's stats, with "estimated_tokens": the conversation's size including tool results
     the model hasn't read yet. If tool results would fill the context (context_limit tokens), it stops
@@ -1510,12 +1542,15 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     once the chat passes stop_at tokens (where after_answer compacts it: --compact-at, or 85% of the context),
     so the tool results are kept and the model goes on after the compaction.
     """
-    refused, used, explained, changed, done_checked, think_now = 0, 0, False, False, False, think_first
+    task = {} if task is None else task
+    used, explained = task.get("used", 0), task.get("explained", False)
+    changed, done_checked = task.get("changed", False), task.get("done_checked", False)
+    refused, think_now, empty = 0, think_first, 0  # empty: empty steps in a row
     while True:
         content, thinking, tool_calls, stats = "", "", [], {}
         printer = MarkdownPrinter(markdown)
         step = dataclasses.replace(cfg, think=True) if think_now and not cfg.think else cfg
-        think_now = False
+        thought_now, think_now = think_now, False
         sent = [hash(json.dumps(m, sort_keys=True)) for m in messages]
         with Waiting(markdown) as waiting, Thinking(markdown, prefix, on_thought) as thought:
             for chunk in chat_stream(step, messages):
@@ -1555,6 +1590,13 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             print(f"{DIM}{prefix}{note}{RESET}")
         stats["estimated_tokens"] = stats.get("prompt_eval_count", 0) + stats.get("eval_count", 0)
 
+        # Nothing to show or do (EMPTY_RETRIES): ask again, as the same step; it isn't kept in the chat.
+        empty = empty + 1 if not tool_calls and not content.strip() else 0
+        if 0 < empty <= EMPTY_RETRIES:
+            print(f"{DIM}{prefix}[the model's step came back empty; asking it again]{RESET}")
+            think_now = thought_now
+            continue
+
         assistant = {"role": "assistant", "content": content}
         if thinking:
             assistant["thinking"] = thinking
@@ -1563,12 +1605,16 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
         messages.append(assistant)
         if not tool_calls:
             if changed and not tools_off and not done_checked:
-                done_checked = True
+                done_checked = task["done_checked"] = True
+                empty = 0  # a new question
                 messages.append({"role": "user", "content": DONE_CHECK})
                 print(f"{DIM}[checking the changes before finishing]{RESET}")
                 think_now = think_at_checks
                 continue
-            if not note:  # the note ended the answer's line
+            if empty:
+                print(f"{RED}{prefix}[the model's answer came back empty {empty} times in a row; say \"continue\" to "
+                      f"go on]{RESET}")
+            elif not note:  # the note ended the answer's line
                 print()
             stats["answer"] = content
             stats["tool_calls"] = used
@@ -1592,6 +1638,7 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
 
         if not explained and any(call["function"]["name"] in hub.local_changes for call in tool_calls):
             explained, think_now = True, think_at_checks
+            task["explained"] = True
             for call in tool_calls:
                 messages.append({"role": "tool", "tool_name": call["function"]["name"], "content": BEFORE_CHANGE})
             print(f"{DIM}[before its first change, the model is asked to say why]{RESET}")
@@ -1612,26 +1659,45 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             shown = shown if len(shown) <= 300 else shown[:300] + "…"  # e.g. a whole file for write_file
             print(f"{DIM}{prefix}[{visible(fn['name'])}] {visible(shown)}{RESET}")
             calls.append((fn["name"], args))
+        # Only the tools it was given: a model can name another (e.g. a helper, given only reading tools, edit_file).
+        offered = {t["function"]["name"] for t in step.tools}
+        for i, (name, _) in enumerate(calls):
+            if i not in results and offered and name not in offered and not (local_tools and name in local_tools):
+                results[i] = (f"Error: there is no tool named {name} here; use one of the tools you were given", [])
         # In the order the model asked for them, so e.g. ask_helper reads a file after the edit_file before it:
         # local tools (ollama-web's own, e.g. update_plan) run here, and the MCP hub runs each stretch of the
         # others (read-only ones at the same time).
         stretch = []
-        for i in [*(i for i in range(len(calls)) if i not in results), None]:
-            if i is not None and not (local_tools and calls[i][0] in local_tools):
-                stretch.append(i)
-                continue
-            for k, result in zip(stretch, hub.call_tools([calls[k] for k in stretch]) if stretch else []):
-                results[k] = result
-            stretch = []
-            if i is None:
-                break
-            try:
-                result = local_tools[calls[i][0]](calls[i][1])
-            except OllamaError:  # ask_helper's model failed: so would the next step of this answer
-                raise
-            except Exception as e:  # e.g. a picture cut off mid-download: the model is told, the answer goes on
-                result = f"Error: {calls[i][0]} failed: {describe(e)}"
-            results[i] = result if isinstance(result, tuple) else (result, [])
+        try:
+            for i in [*(i for i in range(len(calls)) if i not in results), None]:
+                if i is not None and not (local_tools and calls[i][0] in local_tools):
+                    stretch.append(i)
+                    continue
+                if stretch:
+                    finished = []  # filled as they finish, for a stop midway
+                    try:
+                        got = hub.call_tools([calls[k] for k in stretch], finished)
+                    except BaseException:
+                        results.update(zip(stretch, finished))
+                        raise
+                    results.update(zip(stretch, got))
+                    stretch = []
+                if i is None:
+                    break
+                try:
+                    result = local_tools[calls[i][0]](calls[i][1])
+                except OllamaError:  # ask_helper's model failed: so would the next step of this answer
+                    raise
+                except Exception as e:  # e.g. a picture cut off mid-download: the model is told, the answer goes on
+                    result = f"Error: {calls[i][0]} failed: {describe(e)}"
+                results[i] = result if isinstance(result, tuple) else (result, [])
+        except BaseException:
+            # The calls that ran stay in the chat with their results, and the others say they were stopped, so on
+            # "continue" the model knows (Chat._answer keeps a turn up to its last tool result).
+            for i, (name, _) in enumerate(calls):
+                messages.append({"role": "tool", "tool_name": name,
+                                 "content": results[i][0] if i in results else STOPPED_CALL})
+            raise
         added = 0
         for i, (name, args) in enumerate(calls):
             text, images = results[i]
@@ -1653,6 +1719,19 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             if name in hub.local_changes and not text.startswith("Error"):  # a real change, not a declined one
                 changed = True
             added += rough_tokens(message)
+        room = OVERFLOW_AT * context_limit - stats["estimated_tokens"] if context_limit else None
+        if room is not None and added > room:
+            cut = 0  # the longest first, as many as it takes
+            for message in sorted(messages[-len(calls):], key=lambda m: -len(m.get("content") or "")):
+                if added - cut <= room:
+                    break
+                if message["role"] == "tool" and len(message.get("content") or "") > SHORTEN_OVER:
+                    before = rough_tokens(message)
+                    message["content"] = _shorten_result(message["content"])
+                    cut += before - rough_tokens(message)
+            added -= cut
+            if cut:
+                print(f"{DIM}{prefix}[these results would overfill the context: cut ~{cut:,} tokens of them]{RESET}")
         if (used + len(calls)) // CHECKPOINT_EVERY > used // CHECKPOINT_EVERY:
             # A long chain of tool calls can follow a wrong idea for hours; make the model step back and say.
             messages[-1]["content"] += CHECKPOINT.format(n=used + len(calls))
@@ -1662,6 +1741,7 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
                     plan="; ".join(f"{s['status']}: {s['step']}" for s in steps))
             think_now = think_at_checks
         used += len(calls)
+        task.update(used=used, changed=changed)
         stats["estimated_tokens"] += added
         tokens = stats["estimated_tokens"]
         full = context_limit and tokens >= TOOL_LOOP_STOP * context_limit
@@ -1766,11 +1846,21 @@ def attachable_paths(text):
 # "Lions" five times, also with a rule against it; given the joined word, see spelled_note.
 SPELLED = re.compile(r"(?<![\w-])[A-Za-z](?:\s?[-.]\s?[A-Za-z]){2,}(?![\w-])"
                      r"|(?<![\w,])[A-Za-z](?:(?:,\s*|\s)[A-Za-z]){3,}(?![\w,])")
+CODE_LINE = re.compile(r"^\s*(def|for|if|elif|while|class|return|import|from|let|const|var|func|fn)\b|[;{}]\s*$|\s=\s|==")
 
 
 def spelled_note(text):
-    """"[Spelled out letter by letter: l-y-o-n-s = lyons ...]" for the words text spells, or ""."""
-    words = [f"{m.group(0).strip()} = {re.sub(r'[^A-Za-z]', '', m.group(0))}" for m in SPELLED.finditer(text)]
+    """"[Spelled out letter by letter: l-y-o-n-s = lyons ...]" for the words text spells, or "". Not in code
+    (`def f(a, b, c, d):`, `for i, j, k, n in ...`): code blocks, `code`, lines that look like code, and letters
+    in brackets are skipped."""
+    prose = re.sub(r"(?s)```.*?(```|$)|`[^`\n]*`", "\n", text)
+    prose = "\n".join(line for line in prose.splitlines() if not CODE_LINE.search(line))
+    words = []
+    for m in SPELLED.finditer(prose):
+        before, after = prose[max(0, m.start() - 1):m.start()], prose[m.end():m.end() + 1]
+        if before and before in "([{" or after and after in ")]}=":  # f(a, b, c, d), [x, y, z, w]
+            continue
+        words.append(f"{m.group(0).strip()} = {re.sub(r'[^A-Za-z]', '', m.group(0))}")
     return f"[Spelled out letter by letter: {', '.join(words)}. Use exactly these letters.]" if words else ""
 
 
@@ -2048,7 +2138,33 @@ def piped_input():
     mode = os.fstat(sys.stdin.fileno()).st_mode
     if not (stat.S_ISFIFO(mode) or stat.S_ISREG(mode)):  # e.g. /dev/null
         return ""
-    return sys.stdin.read()
+    return sys.stdin.buffer.read().decode("utf-8", errors="replace")  # e.g. a log with Latin-1 in it
+
+
+def keep_awake():
+    """While the model works, the Mac doesn't go to sleep by itself, so a long task goes on while the user is away:
+    macOS puts a Mac nobody uses to sleep, which would pause the task until someone wakes it. caffeinate -i: the
+    display may still turn off, and closing the lid still sleeps; -w: it ends with ollama-web, whatever ends it.
+    Returns the caffeinate process, for let_sleep(), or None (not macOS)."""
+    if sys.platform != "darwin" or not shutil.which("caffeinate"):
+        return None
+    try:
+        return subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+
+
+def let_sleep(awake):
+    """End keep_awake()'s caffeinate (None: nothing to end). It never holds up the prompt: it watches ollama-web,
+    so a wait for it that didn't end would never end."""
+    if awake:
+        awake.terminate()
+        try:
+            awake.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            awake.kill()
+            awake.wait()
 
 
 def notify(seconds):
@@ -2100,6 +2216,8 @@ class Chat:
         self.history = None  # the PrivateFileHistory of the interactive prompt
         self.partial = False  # the last turn failed after tools ran; what they did is kept
         self.pending_notes = []  # e.g. "[I undid ...]", added to the next message so the model knows
+        self.task = {}  # what the current request has done, across its auto-continues (answer's task)
+        self.continuing = False  # after_answer is going on with the task by itself
         self.plan = []  # the current task plan, kept by update_plan and carried through compaction
         self.claude_session = None  # the Claude Code conversation /claude continues
         self.claude_mode = False  # /claude on: every message goes to Claude Code
@@ -2135,7 +2253,7 @@ class Chat:
         self.local_tools, local = {}, []
         if can_tools:
             self.local_tools = {"update_plan": lambda a: run_update_plan(self, a),
-                                "ask_helper": lambda a: self.ask_helper(a.get("task", "")),
+                                "ask_helper": lambda a: self.ask_helper(a.get("task")),
                                 "draw_diagram": lambda a: run_draw_diagram(a, self.cfg.vision, dot, self.unsaved)}
             local = [UPDATE_PLAN_TOOL, HELPER_TOOL, draw_tool(dot)]
             if any(name in self.hub.outside_reads for name in self.hub.routes):
@@ -2212,6 +2330,8 @@ class Chat:
         what it read (HELPER_WRAP_UP), with the tools off: otherwise the main chat would get an empty answer and
         read it all again itself.
         """
+        if not isinstance(task, str) or not task.strip():
+            return "Error: give the helper its task as text (task)."
         read_only = [t for t in self.hub.tools
                     if self.hub.read_only[t["function"]["name"]] and t["function"]["name"] not in self.hub.outside_reads]
         cfg = dataclasses.replace(self.cfg, tools=read_only)
@@ -2219,10 +2339,16 @@ class Chat:
         messages = [{"role": "system", "content": self._system() + "\n\n" + HELPER_RULES},
                     {"role": "user", "content": task}]
         self._wait_for_warm_up()
-        print(f"{DIM}[helper: {cut_middle(task, 60)}]{RESET}")
-        stats = answer(self.hub, cfg, messages, self.opts.verbose, self.markdown, context_limit,
-                      think_first=self.auto_think, think_at_checks=self.auto_think,
-                      prefix="  helper ›", max_tools=HELPER_MAX_TOOLS, on_thought=self._thought)
+        print(f"{DIM}[helper: {visible(cut_middle(task, 60))}]{RESET}")
+        try:
+            stats = answer(self.hub, cfg, messages, self.opts.verbose, self.markdown, context_limit,
+                          think_first=self.auto_think, think_at_checks=self.auto_think,
+                          prefix="  helper ›", max_tools=HELPER_MAX_TOOLS, on_thought=self._thought)
+        except OllamaError as e:
+            if "image" not in str(e).lower():  # the model failed: so would the main chat's next step
+                raise
+            # A picture the helper read that Ollama can't decode: the main chat's own pictures are fine.
+            return f"Error: the helper stopped: Ollama couldn't read a picture it opened ({e})."
         n = stats.get("tool_calls", 0)
         why = ("your context is full" if stats.get("stopped_for_context") else
                "you have used all your tool calls" if stats.get("stopped_for_tools") else None)
@@ -2277,15 +2403,25 @@ class Chat:
         while self.opts.verbose and self._notes:
             print(f"{DIM}[{self._notes.pop(0)}]{RESET}")
 
-    def ask(self, text, piped=""):
-        """Answer a message and save the chat (see _answer for failures)."""
+    def ask(self, text, piped="", continuing=False):
+        """Answer a message and save the chat (see _answer for failures). continuing: after_answer going on with
+        the same request (its tool calls keep counting); else a new request."""
+        if not continuing:
+            self.task = {}
+            point = compact_point(self.opts.compact_at, self.loaded_context or self.cfg.num_ctx)
+            if self.tokens >= point and len(self.messages) > 2:
+                # e.g. a resumed chat whose compaction failed: its next request would overfill the context
+                print(f"{DIM}[the chat is nearly full: compacting it first]{RESET}")
+                self.compact()
         message = user_message(text, self.cfg.vision, piped)
         if self.pending_notes:
             message["content"] = "\n".join(self.pending_notes) + "\n\n" + message["content"]
         self.title = self.title or text or piped.strip()  # before _answer saves the chat the first time
-        stats = self._answer(message)
-        self.pending_notes = []
-        return stats
+        try:
+            return self._answer(message)
+        finally:
+            if any(m is message for m in self.messages):  # it reached the chat (a failed turn can keep it)
+                self.pending_notes = []
 
     def _answer(self, message):
         """Add message and the model's answer to the chat, then save it.
@@ -2303,12 +2439,14 @@ class Chat:
             print(f"{DIM}[thinking on for this one]{RESET}")
         try:
             self._wait_for_warm_up()
+            if self.loaded_context is None:  # the size Ollama really has the model loaded with, if it has
+                self.loaded_context = loaded_context(self.cfg.name)
             stats = answer(self.hub, self.cfg, self.messages, self.opts.verbose, self.markdown,
                            self.loaded_context or self.cfg.num_ctx, think_first=hard,
                            think_at_checks=self.auto_think, local_tools=self.local_tools,
                            stop_at=compact_point(self.opts.compact_at, self.loaded_context or self.cfg.num_ctx),
                            on_text=self.speaker.feed, on_thought=self._thought,
-                           take_queued=self._take_queued, plan=lambda: self.plan)
+                           take_queued=self._take_queued, plan=lambda: self.plan, task=self.task)
         except BaseException as e:
             turn = range(turn_start, len(self.messages))
             check = next((i for i in turn if self.messages[i] == {"role": "user", "content": DONE_CHECK}), None)
@@ -2392,7 +2530,7 @@ class Chat:
             print(f"{DIM}[it was saved with {data['model']}; continuing with {self.cfg.name}]{RESET}")
         last = lambda role: next((m["content"] for m in reversed(self.messages)
                                   if m["role"] == role and m["content"] and not (role == "user" and ollama_note(m))), "")
-        print(f"{DIM}  you: {shorten(last('user'), 200)}\n  ai:  {shorten(last('assistant'), 300)}{RESET}")
+        print(f"{DIM}  you: {visible(shorten(last('user'), 200))}\n  ai:  {visible(shorten(last('assistant'), 300))}{RESET}")
         self.warm_up()
 
     def _move_full_chat(self):
@@ -2420,20 +2558,25 @@ class Chat:
         print(f"{DIM}[summarizing the chat...]{RESET}")
         # Same tools as the chat, so the prompt start stays cached; any tool call is ignored.
         request = [*self.messages, {"role": "user", "content": COMPACT_PROMPT}]
-        summary, stats = "", {}
-        # Nothing shows while Ollama reads the chat and writes the summary (minutes when it has to read the chat
-        # again), so show the wait.
-        with Waiting(self.markdown, "summarizing"):
-            for chunk in chat_stream(self.cfg, request):
-                if "error" in chunk:
-                    raise OllamaError(chunk["error"])
-                if chunk.get("done"):
-                    stats = chunk
-                summary += chunk.get("message", {}).get("content", "")
-        if not stats:
-            raise OllamaError("Ollama stopped mid-answer (the connection closed early)")
-        if not summary.strip():
-            raise OllamaError("the model wrote no summary; the chat is unchanged")
+        for tries in range(EMPTY_RETRIES + 1):  # an empty summary is asked again, as an empty step is
+            summary, stats = "", {}
+            # Nothing shows while Ollama reads the chat and writes the summary (minutes when it has to read the
+            # chat again), so show the wait.
+            with Waiting(self.markdown, "summarizing"):
+                for chunk in chat_stream(self.cfg, request):
+                    if "error" in chunk:
+                        raise OllamaError(chunk["error"])
+                    if chunk.get("done"):
+                        stats = chunk
+                    summary += chunk.get("message", {}).get("content", "")
+            if not stats:
+                raise OllamaError("Ollama stopped mid-answer (the connection closed early)")
+            if summary.strip():
+                break
+            if tries < EMPTY_RETRIES:
+                print(f"{DIM}[the summary came back empty; asking again]{RESET}")
+        else:
+            raise OllamaError(f"the model wrote no summary {EMPTY_RETRIES + 1} times; the chat is unchanged")
         before = self.tokens
         summary_text = f"{SUMMARY_PREFIX}\n{summary.strip()}"
         if self.plan:  # a plan doesn't depend on the summary, so put it back after compaction
@@ -2556,6 +2699,7 @@ class Chat:
             return
         think = "auto" if self.auto_think else self.cfg.think
         self._configure(name, check_model(name), think)
+        self.loaded_context = None  # the old model's; _answer asks Ollama for this one's
         save_setting("model", name)
         print(f"{DIM}[switched to {name}, also for later chats; it reads the chat while you type]{RESET}")
         self.warm_up()
@@ -2617,17 +2761,21 @@ class Chat:
             return None
         if any(m["role"] == "tool" and m["content"] not in (BEFORE_CHANGE, TOOLS_OFF) and m.get("tool_name") not in
                self.local_tools and not self.hub.read_only.get(m.get("tool_name")) for m in previous):
-            print(f"{DIM}[the last answer changed files or ran commands; it may do that again, asking you first]{RESET}")
+            how = ("without asking (--dangerously-skip-permissions)" if self.hub.skip_permissions else
+                   "asking you first for risky ones (--yes)" if self.hub.auto_approve else "asking you first")
+            print(f"{DIM}[the last answer changed files or ran commands; it may do that again, {how}]{RESET}")
         del self.messages[last:]
         print(f"{DIM}[answering again: {shorten(message['content'], 80)}]{RESET}")
         think, auto = self.cfg.think, self.auto_think
         if arg == "think":
             self.set_think(self.think_order()[-1])  # the most careful level (qwen4: max)
+        self.task = {}  # a new try at the request
         try:
             return self._answer(message)
         except BaseException:
             if len(self.messages) <= last:  # nothing of the new answer was kept: keep the previous one
                 self.messages[last:] = previous
+                self.save()  # _answer may have saved the chat without it
             raise
         finally:
             self.cfg.think, self.auto_think = think, auto
@@ -2794,8 +2942,15 @@ class Chat:
         if before is None:
             path.unlink(missing_ok=True)
         else:
-            path.write_bytes(before)
-        log.write_text("".join(line + "\n" for i, line in enumerate(lines) if i != index))
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")  # a kill midway leaves the file as it was
+            tmp.write_bytes(before)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp, path.stat().st_mode & 0o7777)
+            os.replace(tmp, path)
+        with open(UNDO_DIR / "log.lock", "a") as lock:  # the code server (of any ollama-web) writes it too
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            now = log.read_text().splitlines() if log.exists() else []
+            log.write_text("".join(line + "\n" for line in now if line.strip() and line != lines[index]))
         if entry.get("backup"):
             (UNDO_DIR / entry["backup"]).unlink(missing_ok=True)
         verb = "deleted it again" if before is None else "put back how it was before"
@@ -2896,7 +3051,7 @@ class Chat:
             self.path, self.title, self.tokens, self.partial = None, "", 0, False
             self.hub.web_seen, self.unsaved, self.claude_session = False, self.private, None
             self.end_claude()
-            self.plan, self.copies = [], []
+            self.plan, self.copies, self.pending_notes, self.task = [], [], [], {}
             self.warm_up()
         elif cmd == "/tools":
             for name, (server, _) in self.hub.routes.items():
@@ -2998,17 +3153,21 @@ def after_answer(session, stats):
         if not made_room:
             print(f"{DIM}[say \"continue\" to go on once the chat is compacted (/compact)]{RESET}")
             return
-        print(f"{DIM}[continuing after {mode}; Ctrl-C stops]{RESET}")
-        stats = session.ask(AUTO_CONTINUE if mode == "compacted" else AUTO_CONTINUE_SHORTENED)
+        print(f"{DIM}[continuing{'' if mode == 'room' else ' after ' + mode}; Ctrl-C stops]{RESET}")
+        session.continuing = True  # if it fails, "continue" goes on (↑ would send the task's first message again)
+        stats = session.ask({"compacted": AUTO_CONTINUE, "shortened": AUTO_CONTINUE_SHORTENED}.get(mode, CONTINUE),
+                            continuing=True)
+        session.continuing = False
 
 
 def check_context(session, stats):
     """After an answer: say how full the context is, and free room before Ollama starts dropping the chat.
     Cutting old tool results and the model's old thinking keeps the chat word for word, so it is tried first;
-    compact (a summary) is the fallback. Returns (whether it made room, "shortened" or "compacted", or (False, None))."""
-    usage = context_usage(session.cfg.name, stats)
-    if not usage:
-        return False, None
+    compact (a summary) is the fallback. Returns (whether there is room now, how: "shortened", "compacted" or "room",
+    when the chat had room: e.g. a tool loop paused early because the model was loaded with a bigger context than
+    asked), or (False, None). Ctrl-C while it compacts stops as Ctrl-C does anywhere."""
+    usage = context_usage(session.cfg.name, stats) or context_usage(
+        session.cfg.name, stats, session.loaded_context or session.cfg.num_ctx)  # Ollama didn't say (e.g. unloaded)
     used, limit = usage
     if limit != session.cfg.num_ctx and limit != session.loaded_context:
         # Ollama doesn't reload a model for another context size, e.g. after `ollama run` loaded it at 32k.
@@ -3035,10 +3194,12 @@ def check_context(session, stats):
         try:
             session.compact()
             return True, "compacted"
-        except KeyboardInterrupt:
+        except KeyboardInterrupt:  # a stop: what was queued meanwhile waits at the prompt, unsent
             print(f"{RESET}[compacting interrupted; the chat is unchanged]")
+            raise
         except Exception as e:
             print(f"{RESET}{RED}[error: {error_text(e)}]{RESET}")
+            return False, None
     elif used >= point * CONTEXT_WARN / AUTO_COMPACT:
         if by_context:
             print(f"{DIM}[context {used / limit:.0%} full: {used:,} of {limit:,} tokens. At {AUTO_COMPACT:.0%} the "
@@ -3046,7 +3207,7 @@ def check_context(session, stats):
         else:
             print(f"{DIM}[chat at {used:,} tokens. At {point:,} (--compact-at) it is compacted automatically; "
                   f"/compact does it now]{RESET}")
-    return False, None
+    return True, "room"
 
 
 class VoiceKey:
@@ -3103,12 +3264,16 @@ def chat(hub, opts, capabilities, resume=None):
         session.load(*resume)
     else:
         session.warm_up()
-    if one_shot:
-        if session.tokens >= compact_point(opts.compact_at, session.cfg.num_ctx):  # e.g. after many `--resume "..."` runs
-            print(f"{DIM}[the chat is nearly full: compacting it first]{RESET}")
-            session.compact()
-        started = time.monotonic()
-        after_answer(session, session.ask(" ".join(opts.prompt), piped))
+    # Closing the vterm buffer (SIGHUP) or `kill` ends ollama-web as Ctrl-D does, so these stop too: reading aloud
+    # (say) and Claude Code run in sessions of their own, which the hangup doesn't reach. (Claude Code in the middle
+    # of a task is stopped by ClaudeConversation.ask; between tasks it ends once its input does.)
+    atexit.register(lambda: (session.speaker.stop(), session.end_claude()))
+    if one_shot:  # ask() compacts a nearly full chat first (e.g. after many `--resume "..."` runs)
+        started, awake = time.monotonic(), keep_awake()
+        try:
+            after_answer(session, session.ask(" ".join(opts.prompt), piped))
+        finally:
+            let_sleep(awake)
         if sys.stdout.isatty():
             session.resume_hint()
         if opts.notify_after and sys.stdout.isatty() and time.monotonic() - started >= opts.notify_after:
@@ -3153,7 +3318,12 @@ def chat(hub, opts, capabilities, resume=None):
         if not isinstance(line, VoiceKey) and line.split(maxsplit=1)[:1] == ["/voice"]:
             line = VoiceKey(Document(line.strip().removeprefix("/voice").strip()))  # typed after it comes first
         if isinstance(line, VoiceKey):  # F5 or Option+V, or /voice: what was said is sent at once
-            message = session.listen(line.document)
+            try:
+                message = session.listen(line.document)
+            except Exception as e:  # e.g. the recording or the speech model timed out: the chat goes on
+                print(f"{RED}[voice: {error_text(e)}]{RESET}")
+                draft = line.document
+                continue
             if not session.heard:
                 draft = message  # nothing heard: what was typed comes back
                 continue
@@ -3179,7 +3349,8 @@ def chat(hub, opts, capabilities, resume=None):
         if turn:
             TYPING.start(session.history, draft.text if isinstance(draft, Document) else draft or "")
             draft = None
-        stopped = True
+        stopped, session.continuing = True, False
+        awake = keep_awake() if turn else None  # until the task is done, also past each compaction (after_answer)
         try:
             if cmd == "/retry":
                 stats = session.retry(arg.strip())
@@ -3200,9 +3371,11 @@ def chat(hub, opts, capabilities, resume=None):
             print(RESET + "\n[interrupted]" + (kept if session.partial else ""))
         except Exception as e:  # e.g. Ollama restarted or ran out of memory: say so and keep the conversation
             session.speaker.end()
-            again = kept if session.partial else "" if not turn else " Press ↑ to send it again."
+            again = (kept if session.partial else ' Say "continue" to go on.' if session.continuing else
+                     "" if not turn else " Press ↑ to send it again.")
             print(f"{RESET}\n{RED}[error: {error_text(e)}]{RESET}{again}")
         finally:
+            let_sleep(awake)
             queued, typed = TYPING.stop()
         if stopped:  # what was queued isn't sent after a stop: it waits at the prompt, to send or change
             draft = "\n".join(waiting + queued + ([typed] if typed else [])) or None
@@ -3307,11 +3480,19 @@ def main():
     os.environ["OLLAMA_WEB_SESSION"] = SESSION  # for the code server, which /undo's copies come from
     hub = McpHub(Path(opts.config).expanduser().resolve(), auto_approve=opts.yes,
                  skip_permissions=opts.dangerously_skip_permissions)
+    def end(signum, _frame):  # as Ctrl-D: the finally blocks set the terminal back and stop the servers
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, end)
     try:
         chat(hub, opts, capabilities, resume)
     except OllamaError as e:  # one-shot mode; the interactive chat reports errors and goes on
         print(RESET)
         sys.exit(f"error: {e}")
+    except KeyboardInterrupt:  # one-shot mode (the chat itself handles Ctrl-C); what ran is saved
+        print(f"{RESET}\n[interrupted]")
+        sys.exit(130)
     finally:
         TYPING.stop()  # the terminal echoes again, whatever ended the chat (e.g. a second Ctrl-C as it stopped)
         hub.close()

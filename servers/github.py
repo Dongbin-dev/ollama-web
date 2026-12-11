@@ -6,6 +6,7 @@ model can't make it change anything. It uses your own `gh` sign-in: run `gh auth
 
 import json
 import re
+import shlex
 import shutil
 import subprocess
 from typing import Annotated, Literal
@@ -125,11 +126,17 @@ def list_prs(repo, state, author, search, limit):
     else:  # across GitHub: needs something to search for
         if not (author or search):
             raise ToolError("list without repo needs author (e.g. @me) or search")
-        args = ["search", "prs", *([search] if search else []), "--limit", str(limit),
-                "--json", fields.replace(",isDraft", ",isDraft,repository")]
+        args = ["search", "prs", "--limit", str(limit), "--json", fields.replace(",isDraft", ",isDraft,repository")]
         args += ["--author", author] if author else []
         args += ["--state", "open" if state == "open" else "closed"] if state != "all" else []
         args += ["--merged"] if state == "merged" else []
+        # Its words and qualifiers one by one (gh takes one argument with spaces as a phrase, "fix memory leak"
+        # only as those words in a row), after "--" so "-label:bug" isn't read as an option.
+        try:
+            words = shlex.split(search or "")
+        except ValueError:  # an unbalanced quote
+            words = (search or "").split()
+        args += ["--", *words] if words else []
     prs = json.loads(gh(*args) or "[]")
     if not prs:
         return "No pull requests found."

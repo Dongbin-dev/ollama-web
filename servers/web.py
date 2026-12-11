@@ -1,7 +1,8 @@
 """MCP server that gives a model web access: web_search and web_fetch (web pages and PDFs).
 
-web_search uses Ollama's web search API when OLLAMA_API_KEY is set (a free key from
-https://ollama.com/settings/keys; queries then go to ollama.com), and DuckDuckGo otherwise or if that fails. When
+web_search uses Ollama's web search API when OLLAMA_API_KEY is set (a key from
+https://ollama.com/settings/keys; the search itself needs usage credits or a paid plan there, seen 2026-12-10; queries
+then go to ollama.com), and DuckDuckGo otherwise or if that fails. When
 DuckDuckGo blocks automated searches (a bot check: often behind a company VPN, whose one address many people share),
 finds nothing or answers with pages that don't mention the search's words, it tries DuckDuckGo Lite, then Brave
 Search, then Bing, then Wikipedia's own search. If none has such results, the first ones found come with a note, so
@@ -58,6 +59,7 @@ NEEDS_JAVASCRIPT = re.compile(r"enable javascript|javascript (is )?(required|dis
                               re.IGNORECASE)
 EXCERPT_CHARS = 3000  # budget for query-matched passages from long pages
 CHUNK_CHARS = 400  # target passage size for matching
+CJK = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]+")  # Japanese kana and Chinese characters
 STOPWORDS = frozenset(
     "a an and are as at be by did do does for from has have how i in is it its me of on or "
     "page that the this to was were what when where which who why will with".split()
@@ -90,14 +92,14 @@ def is_bot_check(html):
 
 
 def http_fetch(url, data=None, timeout=20):
-    """(body bytes, content type, charset) of url; bodies over MAX_DOWNLOAD_BYTES are cut there."""
+    """(body bytes, content type, charset or None) of url; bodies over MAX_DOWNLOAD_BYTES are cut there."""
     try:
         host = urllib.parse.urlsplit(url).hostname or ""
         ua = CLIENT_UA if host.endswith((".wikipedia.org", ".wikimedia.org")) else UA
         req = urllib.request.Request(ascii_url(url), data=data, headers={"User-Agent": ua})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(MAX_DOWNLOAD_BYTES + 1)
-            return body, resp.headers.get_content_type(), resp.headers.get_content_charset() or "utf-8"
+            return body, resp.headers.get_content_type(), resp.headers.get_content_charset()
     except urllib.error.HTTPError as e:
         with e:
             try:
@@ -116,7 +118,20 @@ def http_fetch(url, data=None, timeout=20):
                         else f"{url}: {e}") from e
 
 
+# A page's own <meta charset="..."> or <meta http-equiv="Content-Type" content="...; charset=...">.
+META_CHARSET = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?([\w.:-]+)""", re.I)
+# What browsers read these labels as: supersets, so a page labeled with the old name still decodes.
+CHARSET_ALIASES = {"gb2312": "gb18030", "gbk": "gb18030", "shift_jis": "cp932", "x-sjis": "cp932",
+                   "euc-kr": "cp949", "iso-8859-1": "cp1252", "latin1": "cp1252", "us-ascii": "cp1252"}
+
+
 def decode(body, charset):
+    """body as text. charset: the HTTP header's; without one, the page's own <meta charset> (older Chinese and
+    Japanese sites declare GBK or Shift_JIS only there), else UTF-8."""
+    if not charset:
+        found = META_CHARSET.search(body[:4096])
+        charset = found[1].decode("ascii") if found else "utf-8"
+    charset = CHARSET_ALIASES.get(charset.lower(), charset)
     try:
         return body[:MAX_DOWNLOAD_BYTES].decode(charset, errors="replace")
     except LookupError:  # a charset name Python doesn't know
@@ -311,10 +326,13 @@ def free_search(query, max_results):
             return results
         problems.append(f"{name}'s results were unrelated" if results else f"{name} found nothing")
         unrelated = unrelated or results
-    if unrelated or not blocked:
+    failed = [p for p in problems if " failed (" in p]
+    if unrelated or not (blocked or failed):  # every search answered; none found anything
         return unrelated
-    hint = "" if OLLAMA_API_KEY else (" (with a free ollama.com API key in OLLAMA_API_KEY, searches use Ollama's "
-                                      "web search instead)")
+    hint = "" if OLLAMA_API_KEY else (" (with an ollama.com API key in OLLAMA_API_KEY, and usage credits or a "
+                                      "paid plan there, searches use Ollama's web search instead)")
+    if not blocked:  # "No results." would read as "it doesn't exist"
+        raise ToolError(f"Nothing found, but not every search worked: DuckDuckGo found nothing; {', '.join(problems)}")
     raise ToolError(f"Search is unavailable for now: {blocked}; {', '.join(problems)}{hint}")
 
 
@@ -344,7 +362,7 @@ def web_search(query: str, max_results: int = 5) -> str:
             results = ollama_search(query, max_results)
         except (OSError, ValueError, KeyError, TypeError) as e:  # bad key, outage, ...: fall back
             print(f"Ollama web search failed, using DuckDuckGo: {e}", file=sys.stderr)
-    if results is None:
+    if not results:  # also when Ollama's search found nothing
         results = free_search(query, max_results)
     if not results:
         return "No results."
@@ -381,6 +399,7 @@ class _TextExtractor(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts, self._open, self._skip = [], [], 0  # open elements; how many of them are SKIP ones
+        self._pre, self.pre_texts = 0, []  # open <pre>s; their text, kept as written (see html_text)
 
     def handle_starttag(self, tag, attrs):
         if tag in self.BLOCK:
@@ -390,6 +409,7 @@ class _TextExtractor(HTMLParser):
         if tag not in self.VOID:
             self._open.append(tag)
             self._skip += tag in self.SKIP
+            self._pre += tag == "pre"
 
     def handle_startendtag(self, tag, attrs):  # <br/>, <path .../>: nothing stays open
         if tag in self.BLOCK:
@@ -405,12 +425,17 @@ class _TextExtractor(HTMLParser):
         for i in range(len(self._open) - 1, -1, -1):
             if self._open[i] == tag:
                 self._skip -= sum(t in self.SKIP for t in self._open[i:])
+                self._pre -= self._open[i:].count("pre")
                 del self._open[i:]
                 return
 
     def handle_data(self, data):
-        if not self._skip:
-            self.parts.append(data)
+        if self._skip:
+            return
+        if self._pre:  # code: its indentation is its structure (YAML, Python)
+            self.pre_texts.append(data)
+            data = f"\0{len(self.pre_texts) - 1}\0"
+        self.parts.append(data)
 
 
 def page_text(url):
@@ -422,26 +447,50 @@ def page_text(url):
             return pdf_text(body)[0]
         except ValueError as e:
             raise ToolError(f"{url}: {e}") from e
-    return html_text(decode(body, charset))
+    if kind in ("text/html", "application/xhtml+xml") or looks_like_html(body):
+        return html_text(decode(body, charset))
+    if kind.startswith(("image/", "audio/", "video/", "font/")) or b"\0" in body[:8192]:
+        raise ToolError(f"{url} is {kind}, not a page with text (show_web_picture shows a picture)")
+    # Plain text, JSON, a raw source file: as it is (an HTML parser drops "<stdio.h>" and the indentation).
+    return decode(body, charset).strip()
+
+
+def looks_like_html(body):
+    """For a page sent without its type (Python then says text/plain) or as a download."""
+    start = body[:1024].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return start.startswith((b"<!doctype html", b"<html", b"<head", b"<!--")) or b"<body" in body[:8192].lower()
 
 
 def html_text(page):
     """The readable text of an HTML page."""
-    # Keep only the main content when the page marks it; site menus cost the model prompt time.
-    main = re.search(r"(?is)<main\b.*?</main>", page) or re.search(r"(?is)<article\b.*?</article>", page)
+    # Keep only the main content when the page marks it; site menus cost the model prompt time. One <article> is
+    # the content; with several (a forum thread, a blog's list, a "Related" teaser first) they all are.
+    main = re.search(r"(?is)<main\b.*?</main>", page)
+    if not main and len(re.findall(r"(?i)<article\b", page)) == 1:
+        main = re.search(r"(?is)<article\b.*?</article>", page)
     if main:
         page = main.group(0)
     parser = _TextExtractor()
-    parser.feed(page)
+    parser.feed(page.replace("\0", ""))  # \0 marks the text of <pre>s
+    parser.close()
     text = re.sub(r"[ \t\r\f\v]+", " ", "".join(parser.parts))
     text = re.sub(r" *\n *", "\n", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return re.sub(r"\0(\d+)\0", lambda m: parser.pre_texts[int(m[1])], text)
 
 
 def _terms(text):
-    words = re.findall(r"[a-z0-9]+(?:[.'][a-z0-9]+)*", text.lower())
+    text = text.lower()
+    words = re.findall(r"[a-z0-9]+(?:[.'][a-z0-9]+)*", text)
     # Fold plurals so "races" matches "race"; real stemming isn't worth a dependency here.
-    return [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words if w not in STOPWORDS]
+    terms = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words if w not in STOPWORDS]
+    for word in re.findall(r"\w+", text):
+        if CJK.search(word):  # no spaces between words: its two-character pieces, as off_topic counts them
+            for run in CJK.findall(word):
+                terms += [run[i:i + 2] for i in range(len(run) - 1)] or [run]
+        elif not word.isascii():  # e.g. Russian, Korean, or "café"
+            terms.append(word)
+    return terms
 
 
 def _chunks(text):
@@ -603,8 +652,13 @@ def browser_html(url):
             page = browser.new_context(user_agent=ua, locale="en-US").new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=30_000)
             deadline = time.monotonic() + BROWSER_WAIT
-            while is_bot_check(page.content()) and time.monotonic() < deadline:
-                page.wait_for_timeout(1000)  # a bot check usually lets a browser through within seconds
+            while time.monotonic() < deadline:  # a bot check usually lets a browser through within seconds
+                try:
+                    if not is_bot_check(page.content()):
+                        break
+                except PlaywrightError:  # it is letting it through: the page is navigating
+                    pass
+                page.wait_for_timeout(1000)
             with contextlib.suppress(PlaywrightError):
                 page.wait_for_load_state("networkidle", timeout=5_000)
             html = page.content()

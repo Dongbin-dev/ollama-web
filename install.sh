@@ -77,7 +77,7 @@ ollama=$(command -v ollama || echo /Applications/Ollama.app/Contents/Resources/o
 if "$ollama" list 2>/dev/null | awk 'NR > 1 {print $1}' | grep -qx "$model"; then echo "$model: already downloaded"
 else run "$ollama" pull "$model"; fi  # ~36 GB for Qwen4 35B, ~18 GB for the 27B models
 
-line="alias ollama-web=$dir/ollama-web"
+line="alias ollama-web='$dir/ollama-web'"
 if grep -qs "^alias ollama-web=" "$HOME/.zshrc"; then echo "alias: already in ~/.zshrc"
 else echo "+ add to ~/.zshrc: $line"; [ -n "$dry" ] || printf '\n# Local Ollama chat with MCP tools\n%s\n' "$line" >> "$HOME/.zshrc"; fi
 
@@ -87,7 +87,8 @@ run "$dir/ollama-web" --help >/dev/null
 # Pages that need JavaScript or block simple readers open in Playwright's own Chromium (~200 MB; Google Chrome can't
 # stand in on a company laptop whose settings stop programs from controlling it). The launcher installs it again when
 # requirements.txt changes Playwright's version; this is for a .venv made before it did.
-run "$dir/.venv/bin/playwright" install --only-shell chromium
+run "$dir/.venv/bin/playwright" install --only-shell chromium ||
+  echo "  Couldn't get the browser for web pages (pages that need one won't open); run ./install.sh again later"
 
 # The model's diagrams of boxes and arrows are laid out by Graphviz (without it, it draws them as SVG).
 if command -v dot >/dev/null; then echo "Graphviz: already installed"
@@ -103,8 +104,10 @@ if command -v ai-sandbox >/dev/null || command -v claude >/dev/null; then echo "
 else echo "For /claude (optional), install Claude Code and sign in once: https://claude.com/claude-code"; fi
 # Voice input (F5): the speech model (874 MB) and the small app that records the microphone, ready before the
 # first F5. The app is built with Apple's command line tools, which Homebrew installs.
-if command -v swiftc >/dev/null; then
-  run "$dir/.venv/bin/python" "$dir/voice.py" setup
+# (/usr/bin/swiftc is there either way: a stub that asks for them.)
+if xcode-select -p >/dev/null 2>&1; then
+  run "$dir/.venv/bin/python" "$dir/voice.py" setup ||
+    echo "  Voice isn't set up (the download or build failed); the rest works. Run ./install.sh again later"
 else
   echo "Voice needs Apple's command line tools: a window opens to install them; run ./install.sh again after"
   run xcode-select --install || true
@@ -119,7 +122,8 @@ if grep -qs "ollama-web/emacs" "$init"; then echo "Emacs: already set up in $ini
   fi
 elif [ -f "$init" ] || [ -d "$HOME/.emacs.d" ]; then
   echo "+ add M-x ollama-web to $init"
-  [ -n "$dry" ] || sed "s|@DIR@|$dir|g" >> "$init" <<'ELISP'
+  sed_dir=$(printf '%s' "$dir" | sed 's/[|&\\]/\\&/g')  # a | or & in the folder's name is literal
+  [ -n "$dry" ] || sed "s|@DIR@|$sed_dir|g" >> "$init" <<'ELISP'
 
 ;; Local AI chat (@DIR@) in vterm: M-x ollama-web, ollama-web-send-region,
 ;; ollama-web-send-file. Added by its install.sh.
@@ -130,7 +134,7 @@ elif [ -f "$init" ] || [ -d "$HOME/.emacs.d" ]; then
       (autoload cmd "ollama-web" nil t))
     (autoload 'ollama-web-show-picture "ollama-web")
     (setq ollama-web-command
-          (concat (expand-file-name "ollama-web" (file-name-directory dir))
+          (concat (shell-quote-argument (expand-file-name "ollama-web" (file-name-directory dir)))
                   " --dangerously-skip-permissions"))
     (with-eval-after-load 'vterm
       (add-to-list 'vterm-eval-cmds '("ollama-web-show-picture" ollama-web-show-picture)))))

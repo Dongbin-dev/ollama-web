@@ -100,20 +100,39 @@ def block(path, folder, allowed=lambda p: True):
 
 def blocks(folders, allowed=lambda p: True, skip=None):
     """The instruction blocks of these folders, in their order; skip is a file not to include (e.g. the one a tool
-    just read)."""
-    found = [(f, folder) for folder in folders for f in files(folder) if f != skip]
+    just read). A folder's file that is a symlink must point to Markdown that allowed() lets an import read: a
+    cloned repo's CLAUDE.md can point to anything, e.g. ~/.ssh/id_rsa or an .env."""
+    found = [(f, folder) for folder in folders for f in files(folder)
+             if f != skip and (f == own_notes(folder) or _readable(f, allowed))]
     return [b for b in (block(f, folder, allowed) for f, folder in found) if b]
 
 
+def _readable(path, allowed):
+    try:
+        if not path.is_symlink():
+            return True
+        target = path.resolve()
+        return target.suffix.lower() == ".md" and allowed(target)
+    except (OSError, RuntimeError):  # a symlink loop
+        return False
+
+
 def drop_known(text, messages):
-    """text without the instruction blocks that are already in these messages (or earlier in text)."""
+    """text without the instruction blocks that are already in these messages (or earlier in text). Only the
+    blocks the code server adds at the end of a result: one inside it (e.g. `cat` of a file with one) is output."""
     seen = [m.get("content") or "" for m in messages]
-
-    def keep(m):
+    found, tail, end = list(BLOCK.finditer(text)), [], len(text.rstrip())
+    while found and not text[found[-1].end():end].strip():  # the run of blocks the result ends with
+        tail.insert(0, found.pop())
+        end = tail[0].start()
+    if not tail:
+        return text
+    out, at = text[:end], end
+    for m in tail:
         header = m.group(0).lstrip("\n").split("\n", 1)[0]
+        gap, at = text[at:m.start()], m.end()
         if any(header in s for s in seen):
-            return ""
+            continue
         seen.append(m.group(0))
-        return m.group(0)
-
-    return BLOCK.sub(keep, text)
+        out += gap + m.group(0)
+    return out + text[at:]

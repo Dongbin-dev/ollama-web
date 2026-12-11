@@ -20,6 +20,7 @@ import asyncio
 import atexit
 import contextlib
 import difflib
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -89,6 +90,7 @@ MAX_FILES = 200
 MAX_ENTRIES = 300
 MAX_LINE_CHARS = 300
 MAX_READ_LINES = 400
+MAX_READ_LINE = 1000  # characters of one line read_file shows
 MAX_READ_CHARS = 16000
 READ_MARK = "→"  # read_file shows each line as its number, this, then the line
 READ_NUMBER = re.compile(rf"^ *\d+{READ_MARK}")  # that start of a line, if a model copies it into old_text
@@ -353,9 +355,11 @@ def _repo_files(repo, target, deadline):
 
 def _grep_file(path, rx, limit):
     out = []
-    if path.is_symlink() and not _inside(path):  # read_file refuses these too
+    if path.is_symlink() and (not _inside(path) or _is_secret(path.resolve().name)):  # read_file refuses these too
         return out
     try:
+        if not path.is_file():  # a FIFO would block the search for good
+            return out
         with open(path, "rb") as f:
             if b"\0" in f.read(8192):
                 return out
@@ -381,13 +385,14 @@ def _braces(pattern):
 def _pathspecs(repo, target, glob):
     spec = "." if target == repo else str(target.relative_to(repo))
     if glob and target.is_dir():
-        prefix = "" if spec == "." else spec + "/"
+        # The folder's own name is literal: "app/[id]" is a folder, not "app/i" or "app/d"
+        prefix = "" if spec == "." else re.sub(r"([*?\[])", r"[\1]", spec) + "/"
         return [f":(glob){prefix}**/{g}" for g in _braces(glob)]  # several pathspecs match any of them
     return [spec]
 
 
-def _finish(lines, limit, deadline, what):
-    notes = []
+def _finish(lines, limit, deadline, what, skipped=()):
+    notes = [f"not searched, git failed there: {s}" for s in skipped]
     if len(lines) >= limit:
         notes.append(f"showing the first {limit} {what}; narrow the search for more")
     if time.monotonic() > deadline:
@@ -414,24 +419,36 @@ def grep(
     except re.error as e:
         raise ToolError(f"bad pattern: {e}") from e
     globs = _braces(glob) if glob else []
-    out = []
+    out, skipped = [], []
     for repo, target in _units(top, deadline):
         if repo and GIT_PCRE:  # git grep is far faster than reading files one by one
-            cmd = _git("-C", str(repo), "grep", "-n", "-I", "--no-color", "-P", *(["-i"] if ignore_case else []))
+            # --untracked: also the files not committed yet (e.g. the one the model just wrote), as _repo_files
+            cmd = _git("-C", str(repo), "grep", "--untracked", "-n", "-I", "--no-color", "-P",
+                       *(["-i"] if ignore_case else []))
             cmd += ["-e", pattern, "--", *_pathspecs(repo, target, glob)]
-            for line in _run_lines(cmd, MAX_MATCHES - len(out), deadline):
+            try:
+                lines = _run_lines(cmd, MAX_MATCHES - len(out), deadline)
+            except ToolError as e:  # one broken repo (e.g. a stale worktree) doesn't stop the whole search
+                skipped.append(f"{_rel(repo)}: {e}")
+                continue
+            for line in lines:
                 file, _, rest = line.partition(":")
                 if not _is_secret(Path(file).name):
                     out.append(f"{_rel(repo / file)}:{rest[:MAX_LINE_CHARS]}")
         else:
-            for f in _repo_files(repo, target, deadline) if repo else [target]:
+            try:
+                files = _repo_files(repo, target, deadline) if repo else [target]
+            except ToolError as e:
+                skipped.append(f"{_rel(repo)}: {e}")
+                continue
+            for f in files:
                 if (not globs or any(fnmatch.fnmatch(f.name, g) for g in globs)) and not _is_secret(f.name):
                     out += _grep_file(f, rx, MAX_MATCHES - len(out))
                 if len(out) >= MAX_MATCHES or time.monotonic() > deadline:
                     break
         if len(out) >= MAX_MATCHES or time.monotonic() > deadline:
             break
-    return _finish(out, MAX_MATCHES, deadline, "matches") + _instructions(top)
+    return _finish(out, MAX_MATCHES, deadline, "matches", skipped) + _instructions(top)
 
 
 @mcp.tool(structured_output=False, annotations=READS)
@@ -447,16 +464,21 @@ def find_files(
         matches = lambda rel: any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, "*/" + p) for p in patterns)
     else:
         matches = lambda rel: any(fnmatch.fnmatch(rel.rsplit("/", 1)[-1], p) for p in patterns)
-    out = []
+    out, skipped = [], []
     for repo, target in _units(top, deadline):
-        for f in _repo_files(repo, target, deadline) if repo else [target]:
+        try:
+            files = _repo_files(repo, target, deadline) if repo else [target]
+        except ToolError as e:  # one broken repo (e.g. a stale worktree) doesn't stop the whole search
+            skipped.append(f"{_rel(repo)}: {e}")
+            continue
+        for f in files:
             if matches(_rel(f)) and _visible(f):
                 out.append(_rel(f))
                 if len(out) >= MAX_FILES:
                     break
         if len(out) >= MAX_FILES or time.monotonic() > deadline:
             break
-    return _finish(out, MAX_FILES, deadline, "files") + _instructions(top)
+    return _finish(out, MAX_FILES, deadline, "files", skipped) + _instructions(top)
 
 
 def _mtime(p):
@@ -552,7 +574,10 @@ def read_file(
             if start <= total < start + limit and chars < MAX_READ_CHARS:
                 # An arrow, not spaces, after the number: models counted 2 spaces of gap into the indentation
                 # of edit_file's old_text (75 of 95 failed edits in real chats).
-                line = f"{total:>5}{READ_MARK}{text.rstrip()[:1000]}"
+                text = text.rstrip()
+                if len(text) > MAX_READ_LINE:  # said, or a rewrite of the file from this would drop the rest
+                    text = f"{text[:MAX_READ_LINE]} …[line cut: {len(text):,} characters; see the rest with grep or run_command]"
+                line = f"{total:>5}{READ_MARK}{text}"
                 shown.append(line)
                 chars += len(line)
     if not shown:
@@ -771,9 +796,13 @@ def _plan_edit(path: str, old_text: str, new_text: str, replace_all: bool = Fals
         raise ToolError(f"{_rel(p)}: no such file; use write_file to create it")
     if not old_text:
         raise ToolError("old_text is empty")
-    if old_text not in old and "\r\n" in old and "\r" not in old_text:
-        # read_file shows CRLF (Windows) files with plain newlines; match and keep the file's line endings.
-        old_text, new_text = old_text.replace("\n", "\r\n"), new_text.replace("\n", "\r\n")
+    if "\r\n" in old:
+        # read_file shows CRLF (Windows) files with plain newlines; match and keep the file's line endings, also
+        # when a one-line old_text matched as written.
+        if old_text not in old and "\r" not in old_text:
+            old_text = old_text.replace("\n", "\r\n")
+        if "\r" not in new_text:
+            new_text = new_text.replace("\n", "\r\n")
     count = old.count(old_text)
     if count == 0:
         start, end, replacement, note = _loose_edit(p, old, old_text, new_text, replace_all)
@@ -808,6 +837,32 @@ def _ask_write(change: Annotated[Change, Resolve(_plan_write)]) -> Elicit[Approv
     return _question(change)
 
 
+def undo_log_lock(folder):
+    """An exclusive lock on the undo log (fcntl.flock), for as long as the with block runs."""
+    @contextlib.contextmanager
+    def held():
+        with open(folder / "log.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+    return held()
+
+
+def write_atomic(path, data):
+    """Write data to path through a temporary file beside it, so a full disk or a kill midway leaves the file as
+    it was, not cut off. The file keeps its permissions."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        with contextlib.suppress(FileNotFoundError):
+            os.chmod(tmp, path.stat().st_mode & 0o7777)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def _save_undo(change):
     """Keep what change replaces in UNDO_DIR: log.jsonl lists changes, oldest first, each with its backup."""
     UNDO_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -820,12 +875,13 @@ def _save_undo(change):
              "session": os.environ.get("OLLAMA_WEB_SESSION", ""),  # the ollama-web that made it: its /undo
              "after_sha256": hashlib.sha256(change.new.encode("utf-8")).hexdigest()}
     log = UNDO_DIR / "log.jsonl"
-    lines = (log.read_text().splitlines() if log.exists() else []) + [json.dumps(entry)]
-    for old in lines[:-MAX_UNDO]:
-        with contextlib.suppress(ValueError, OSError, TypeError):
-            if name := json.loads(old).get("backup"):
-                (UNDO_DIR / name).unlink()
-    log.write_text("\n".join(lines[-MAX_UNDO:]) + "\n")
+    with undo_log_lock(UNDO_DIR):  # two ollama-web sessions can change files at once
+        lines = (log.read_text().splitlines() if log.exists() else []) + [json.dumps(entry)]
+        for old in lines[:-MAX_UNDO]:
+            with contextlib.suppress(ValueError, OSError, TypeError):
+                if name := json.loads(old).get("backup"):
+                    (UNDO_DIR / name).unlink()
+        log.write_text("\n".join(lines[-MAX_UNDO:]) + "\n")
 
 
 def _apply(change, approval):
@@ -840,7 +896,7 @@ def _apply(change, approval):
         except OSError as e:  # e.g. disk full: don't change a file that /undo couldn't restore
             raise ToolError(f"couldn't save an undo copy, so {rel} wasn't changed: {e}") from e
     change.path.parent.mkdir(parents=True, exist_ok=True)
-    change.path.write_bytes(change.new.encode("utf-8"))
+    write_atomic(change.path, change.new.encode("utf-8"))
     n = len(change.new.splitlines())
     summary = f"{'Created' if change.old is None else 'Updated'} {rel} ({n} line{'' if n == 1 else 's'})."
     if change.old is None:
@@ -878,6 +934,7 @@ def write_file(
 COMMAND_TIMEOUT = 120  # default seconds; the model may ask for up to MAX_COMMAND_TIMEOUT
 MAX_COMMAND_TIMEOUT = 600
 MAX_OUTPUT_CHARS = 12000  # head and tail of long output are kept; errors are usually at the end
+KEEP_OUTPUT_BYTES = 4 * MAX_OUTPUT_CHARS  # of each, while it runs (a UTF-8 character is 1-4 bytes)
 # Asked about even when the client auto-approves (ollama-web --yes); a heuristic, not a sandbox.
 _GIT = r"\bgit\b(?:\s+(?:-[Cc]\s+\S+|--?[\w-]+(?:=\S+)?))*\s+"  # git, then global options like -C dir
 DANGEROUS = re.compile(
@@ -942,26 +999,35 @@ async def run_command(
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,  # own group, killed as one
     )
     RUNNING.add(proc.pid)
-    chunks = []
+    # Only the start and the end are kept (the model gets MAX_OUTPUT_CHARS of them): a command printing in a loop
+    # (`yes`, a stuck test) writes GBs in its 2 minutes.
+    head, tail, size = bytearray(), bytearray(), 0
 
     async def read_output():
+        nonlocal size
         unsent, sent_at = b"", 0.0
         while chunk := await proc.stdout.read(65536):
-            chunks.append(chunk)
-            unsent += chunk
-            # Live output for the user (the model gets all of it at the end), at most ~3 updates a second.
+            size += len(chunk)
+            room = KEEP_OUTPUT_BYTES - len(head)
+            if room > 0:
+                head.extend(chunk[:room])
+            tail.extend(chunk[max(room, 0):])
+            if len(tail) > 2 * KEEP_OUTPUT_BYTES:
+                del tail[:-KEEP_OUTPUT_BYTES]
+            unsent = (unsent + chunk)[-65536:]  # the live view shows the last lines anyway
+            # Live output for the user (the model gets the output at the end), at most ~3 updates a second.
             if b"\n" in unsent and time.monotonic() - sent_at > 0.3:
                 lines, _, unsent = unsent.rpartition(b"\n")
-                await _progress(ctx, sum(map(len, chunks)), lines)
+                await _progress(ctx, size, lines)
                 sent_at = time.monotonic()
         if unsent.strip():
-            await _progress(ctx, sum(map(len, chunks)), unsent)
+            await _progress(ctx, size, unsent)
         await proc.wait()
 
     try:
         await asyncio.wait_for(read_output(), limit)
         status = f"exit code {proc.returncode}"
-    except TimeoutError:
+    except (TimeoutError, asyncio.TimeoutError):  # one class since Python 3.11
         _kill_group(proc.pid)
         status = f"stopped after {limit}s timeout"
     except asyncio.CancelledError:  # the user pressed Ctrl-C, or the client is closing
@@ -969,10 +1035,15 @@ async def run_command(
         raise
     finally:
         RUNNING.discard(proc.pid)
-    text = b"".join(chunks).decode("utf-8", errors="replace")
-    if len(text) > MAX_OUTPUT_CHARS:
-        head, tail = MAX_OUTPUT_CHARS // 3, MAX_OUTPUT_CHARS * 2 // 3
-        text = f"{text[:head]}\n...[{len(text) - head - tail:,} chars cut]...\n{text[-tail:]}"
+    end = bytes(tail[-KEEP_OUTPUT_BYTES:])
+    text = (bytes(head) + end).decode("utf-8", errors="replace")
+    first, last = MAX_OUTPUT_CHARS // 3, MAX_OUTPUT_CHARS * 2 // 3
+    if size > len(head) + len(end):  # more than was kept: say how much in all
+        opening, ending = head.decode("utf-8", errors="replace")[:first], end.decode("utf-8", errors="replace")[-last:]
+        cut = size - len(opening.encode("utf-8")) - len(ending.encode("utf-8"))
+        text = f"{opening}\n...[{cut:,} bytes of output cut]...\n{ending}"
+    elif len(text) > MAX_OUTPUT_CHARS:
+        text = f"{text[:first]}\n...[{len(text) - first - last:,} chars cut]...\n{text[-last:]}"
     return f"$ {plan.command}\n[{status}, {time.monotonic() - start:.1f}s, in {_rel(plan.cwd)}/]\n{text}" + \
         _instructions(plan.cwd)
 

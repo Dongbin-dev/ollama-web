@@ -199,8 +199,8 @@ def one_shot(data, *args, stdin=None, model="fake"):
 
 def session(data, steps, *args, cwd=None, env=None, think="auto"):
     """Run an interactive session in a pseudo-terminal (in folder cwd, with env added to its environment): steps
-    are (text, seconds to wait after sending it). Returns (exit status or None, the output with escape codes
-    removed)."""
+    are (text, seconds to wait after sending it), or (a function, called with the session's process ID, 0).
+    Returns (exit status or None, the output with escape codes removed)."""
     pid, fd = pty.fork()
     if pid == 0:
         if cwd:
@@ -209,6 +209,9 @@ def session(data, steps, *args, cwd=None, env=None, think="auto"):
     fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
     out = b""
     for text, wait in steps:
+        if callable(text):
+            text(pid)
+            continue
         pending, end = text.encode(), time.monotonic() + wait
         while time.monotonic() < end:
             readable, writable, _ = select.select([fd], [fd] if pending else [], [], 0.02)
@@ -1961,7 +1964,7 @@ def context_guard_and_compaction():
     import ollama_web as o
     # A long task goes on by itself however often the chat must be compacted (it stopped after 6 in a row).
     asked = []
-    chat = types.SimpleNamespace(ask=lambda text: asked.append(text) or {"stopped_for_context": len(asked) < 9})
+    chat = types.SimpleNamespace(ask=lambda text, continuing=False: asked.append(text) or {"stopped_for_context": len(asked) < 9})
     real = o.check_context
     o.check_context = lambda session, stats: (True, "compacted")
     try:
@@ -1972,13 +1975,19 @@ def context_guard_and_compaction():
     check(len(asked) == 9 and asked[0] == o.AUTO_CONTINUE and 'say "continue"' not in said.getvalue(),
           f"it goes on until the task is done: {len(asked)} {said.getvalue()[-300:]!r}")
     data = fresh_dir("context")
-    _, out = session(data, [STARTUP, ("bigtool\r", 3), BYE], "--config", str(mcp_config(data)), "--yes", "--context", "2048")
+    # bigtool brings the chat to ~2,370 tokens: at --context 2520 that's 94%, past TOOL_LOOP_STOP's 92%
+    _, out = session(data, [STARTUP, ("bigtool\r", 3), BYE], "--config", str(mcp_config(data)), "--yes", "--context", "2520")
     check("[stopped before the next step" in out and "compacted" in out, "a tool loop stops before overflowing, then compacts")
     check("[continuing after compacted" in out and "ECHO" in out.split("continuing after compacted")[-1],
           "then goes on by itself")
     request = OLLAMA.requests()[-1]["msgs"]
     check(request[0][1].startswith("[Summary") and request[-1][1].startswith("Continue the task"),
           f"from the summary: {request}")
+    # ... and at 2048 it's 116%: so much that even summarizing the chat would overflow, so the result is cut.
+    data = fresh_dir("context-over")
+    _, out = session(data, [STARTUP, ("bigtool\r", 3), BYE], "--config", str(mcp_config(data)), "--yes", "--context", "2048")
+    check("[these results would overfill the context: cut" in out and "[stopped before the next step" not in out,
+          f"a result that would overfill the context is cut: {out[-600:]}")
     data = fresh_dir("checkpoint")
     _, out = session(data, [STARTUP, ("manytools\r", 8), BYE], "--config", str(mcp_config(data)))
     check("CHECKPOINT after 25" in out, f"after 25 tool calls the model is asked to sum up: {out[-400:]}")
@@ -2181,28 +2190,37 @@ def update_plan_tool():
           f"a step can't send escape sequences to the terminal: {shown.getvalue()!r}")
 
 
-def run_answer(steps, hub, local_tools=None, plan=None):
+def run_answer(steps, hub, local_tools=None, plan=None, task=None, tools=(), context_limit=None, messages=None):
     """ollama_web.answer() with the model's turns scripted: steps is a list of turns, each the tool calls
-    [(name, arguments), ...] it makes; then it answers "DONE". Returns (stats, the chat's messages)."""
+    [(name, arguments), ...] it makes, or None for an empty step; then it answers "DONE". tools: the names of the
+    tools offered. Returns (stats, the chat's messages); stats["printed"] is what it printed. An exception from
+    answer() is raised, with the messages as e.messages."""
     import contextlib, io
     import ollama_web as o
     turns = list(steps)
 
     def fake_stream(cfg, messages):
         calls = turns.pop(0) if turns else []
-        message = {"role": "assistant", "content": "" if calls else "DONE"}
+        message = {"role": "assistant", "content": "DONE" if calls == [] else ""}
+        if calls is None:  # as qwen4's broken step (EMPTY_RETRIES)
+            message["thinking"] = 'The file shows "qu\n</parameter>\n</function>\n</tool_call>'
         if calls:
             message["tool_calls"] = [{"function": {"name": name, "arguments": args}} for name, args in calls]
         yield {"message": message, "done": True, "prompt_eval_count": 10, "eval_count": 1}
 
-    messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}]
+    messages = messages or [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}]
+    offered = [{"type": "function", "function": {"name": name, "description": "", "parameters": {}}} for name in tools]
     real, o.chat_stream = o.chat_stream, fake_stream
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            stats = o.answer(hub, o.ModelConfig("fake", [], False, True, "30m", 131072), messages, False,
-                             local_tools=local_tools, plan=plan)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            stats = o.answer(hub, o.ModelConfig("fake", offered, False, True, "30m", 131072), messages, False,
+                             context_limit=context_limit, local_tools=local_tools, plan=plan, task=task)
+    except BaseException as e:
+        e.messages, e.printed = messages, out.getvalue()
+        raise
     finally:
         o.chat_stream = real
+    stats["printed"] = out.getvalue()
     return stats, messages
 
 
@@ -2210,7 +2228,7 @@ def run_answer(steps, hub, local_tools=None, plan=None):
 def checkpoint_shows_the_plan():
     # qwen4 left a step "doing" for hours while it made that step's changes; the checkpoint shows the plan.
     import types
-    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls: [])
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls, done=None: [])
     plan = [{"step": "read the code", "status": "done"}, {"step": "change it", "status": "doing"}]
     _, messages = run_answer([[("t", {})]] * 25, hub, {"t": lambda args: "ok"}, plan=lambda: plan)
     notes = [m["content"] for m in messages if m["role"] == "tool" and "tool calls since" in m["content"]]
@@ -2220,6 +2238,227 @@ def checkpoint_shows_the_plan():
     _, messages = run_answer([[("t", {})]] * 25, hub, {"t": lambda args: "ok"}, plan=lambda: [])
     check(not any("your plan" in m["content"] for m in messages if m["role"] == "tool"),
           "without a plan the checkpoint doesn't mention one")
+
+
+@test
+def empty_step_is_asked_again():
+    # qwen4 ended a long task alone at night with a step that had no text and no tool call (its thinking broke off
+    # into "</tool_call>"): the task stopped as if it were done. Such a step is asked again, up to twice in a row.
+    import types
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls, done=None: [])
+    stats, messages = run_answer([None, [("t", {})], None, None], hub, {"t": lambda args: "ok"})
+    steps = [m for m in messages if m["role"] == "assistant"]
+    check(stats["answer"] == "DONE" and stats["tool_calls"] == 1 and len(steps) == 2 and steps[0].get("tool_calls")
+          and all(m.get("content") or m.get("tool_calls") for m in steps),
+          f"the empty steps were asked again and not kept: {stats} {messages}")
+    check(stats["printed"].count("came back empty; asking it again") == 3, f"each retry says so: {stats['printed']!r}")
+    stats, messages = run_answer([None, None, None], hub)
+    check(stats["answer"] == "" and [m["content"] for m in messages if m["role"] == "assistant"] == [""],
+          f"after 2 retries the empty answer ends it (no 4th try): {stats} {messages}")
+    check("came back empty 3 times in a row" in stats["printed"], f"and says so: {stats['printed']!r}")
+
+
+@test
+def a_long_task_goes_on_past_empty_output_and_keeps_the_mac_awake():
+    # 2026-12-10: qwen4 ended a long task with an empty step while the user was away (2.5 hours lost). An empty
+    # step or summary is asked again; and while the model works, macOS doesn't put the Mac to sleep by itself.
+    data = fresh_dir("empty-output")
+    awake = []
+    held = lambda pid: f"on behalf of Process ID {pid}" in subprocess.run(
+        ["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
+    _, out = session(data, [STARTUP, ("emptystep\r", 2), ("emptysummary\r", 1.5), ("/compact\r", 3),
+                            ("nosummary\r", 1.5), ("/compact\r", 3),
+                            (lambda pid: awake.append(held(pid)), 0), ("slow\r", 1.5),
+                            (lambda pid: awake.append(held(pid)), 0), ("", 3),
+                            (lambda pid: awake.append(held(pid)), 0), BYE],
+                     "--config", str(no_servers(data)))
+    check("[the model's step came back empty; asking it again]" in out and "RETRIED OK" in out,
+          f"an empty step is asked again: {out[:1500]!r}")
+    first, second = out.split("emptysummary", 1)[1].split("nosummary", 1)
+    check(first.count("[the summary came back empty; asking again]") == 1 and "[compacted " in first,
+          f"an empty summary is asked again, and the chat is compacted: {first!r}")
+    check(second.count("[the summary came back empty; asking again]") == 2
+          and "the model wrote no summary 3 times; the chat is unchanged" in second,
+          f"after 2 more it stops, and the chat stays: {second[:1500]!r}")
+    if sys.platform == "darwin":
+        check(awake == [False, True, False], f"the Mac is kept awake only while the model works: {awake}")
+
+
+@test
+def a_step_stopped_midway_keeps_the_calls_that_ran():
+    # Ctrl-C during the 2nd call of [update_plan-like local tool, edit, command] lost the results of the calls that
+    # had run, and _answer then dropped the step: on "continue" the model didn't know a file had changed.
+    import types
+    def hub_calls(calls, done=None):
+        done.append(("EDITED a.py", []))
+        raise KeyboardInterrupt  # while the command runs
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=hub_calls)
+    import ollama_web as o
+    try:
+        run_answer([[("t", {}), ("edit_file", {}), ("run_command", {}), ("t", {})]], hub, {"t": lambda a: "T RAN"})
+        check(False, "Ctrl-C goes on up")
+    except KeyboardInterrupt as e:
+        results = [m["content"] for m in e.messages if m["role"] == "tool"]
+        check(results == ["T RAN", "EDITED a.py", o.STOPPED_CALL, o.STOPPED_CALL],
+              f"what ran keeps its result, the rest says it was stopped: {results}")
+
+
+@test
+def a_task_counts_its_calls_across_compactions():
+    # The checkpoint (every 25 calls) and the done-check counted per answer, and after_answer starts a new answer
+    # after each compaction: with ~19k tokens between cut and compaction a long task never reached 25.
+    import types
+    hub = types.SimpleNamespace(local_changes={"edit_file"}, outside_reads=set(), open_world=set(),
+                                call_tools=lambda calls, done=None: [("ok", [])] * len(calls))
+    task = {"used": 20, "changed": True, "explained": True}  # as the request's answers before the compaction left it
+    stats, messages = run_answer([[("t", {})]] * 10, hub, {"t": lambda a: "ok"}, task=task)
+    check(task["used"] == 30, f"it goes on counting: {task}")
+    notes = [m["content"] for m in messages if "tool calls since" in m["content"]]
+    check(len(notes) == 1 and "25 tool calls since" in notes[0], f"the checkpoint comes at the task's 25th: {notes}")
+    check(any(m["role"] == "user" and m["content"].startswith("[ollama-web: before you finish") for m in messages),
+          "and the done-check covers the change made before the compaction")
+
+
+@test
+def only_the_tools_given_run_and_one_step_cant_overfill_the_context():
+    # The helper is given only reading tools, but a model can name any tool, and the hub would run it.
+    import types
+    ran = []
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(),
+                                call_tools=lambda calls, done=None: ran.extend(calls) or [("x" * 20000, [])] * len(calls))
+    stats, messages = run_answer([[("read_file", {}), ("edit_file", {})]], hub, tools=["read_file"])
+    results = [m["content"] for m in messages if m["role"] == "tool"]
+    check([name for name, _ in ran] == ["read_file"] and results[1].startswith("Error: there is no tool named edit_file"),
+          f"a tool it wasn't given doesn't run: {ran} {results[1][:80]!r}")
+    # 20,000 characters are ~6,700 tokens: past 95% of a 5,000-token context, so the step's long result is cut.
+    stats, messages = run_answer([[("read_file", {})]], hub, tools=["read_file"], context_limit=5000)
+    result = next(m["content"] for m in messages if m["role"] == "tool")
+    check("cut to save room" in result and len(result) < 2000 and "would overfill the context" in stats["printed"],
+          f"a step's results that would overfill the context are cut: {len(result)} {stats['printed']!r}")
+
+
+@test
+def a_pause_with_room_goes_on_and_ctrl_c_while_compacting_stops():
+    # The tool loop paused at 111k (the 128k asked for) with the model loaded at 256k: check_context found room
+    # and the task stopped with 'say "continue"', while the user was away.
+    import types, contextlib, io
+    import ollama_web as o
+    asked = []
+    stub = types.SimpleNamespace(cfg=types.SimpleNamespace(name="m", num_ctx=131072), loaded_context=None,
+                                 opts=types.SimpleNamespace(compact_at=131072), continuing=False,
+                                 ask=lambda text, continuing=False: asked.append((text, continuing)) or {})
+    real = o.context_usage
+    o.context_usage = lambda model, stats, limit=None: (112000, 262144)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            o.after_answer(stub, {"stopped_for_context": True})
+    finally:
+        o.context_usage = real
+    check(asked == [(o.CONTINUE, True)], f"it goes on: {asked}")
+    # Ctrl-C while it compacts is a stop (what was queued waits at the prompt), not "compacting interrupted" and on.
+    def interrupted():
+        raise KeyboardInterrupt
+    stub = types.SimpleNamespace(cfg=types.SimpleNamespace(name="m", num_ctx=1000), loaded_context=1000,
+                                 opts=types.SimpleNamespace(compact_at=0),
+                                 shorten_old_results=lambda needed: (False, 0), compact=interrupted)
+    o.context_usage = lambda model, stats, limit=None: (900, 1000)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            o.check_context(stub, {})
+        check(False, "Ctrl-C while compacting goes on up")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        o.context_usage = real
+
+
+@test
+def code_server_review_fixes():
+    # Found in a review (2026-12-10): each of these gave the model wrong or missing results, or read a secret.
+    import os, stat as st
+    root = fresh_dir("review-code").resolve()
+    repo = root / "proj"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "old.py").write_text("import needle_a\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    (repo / "new.py").write_text("needle_a()\n")  # not committed yet
+    (root / "loose").mkdir()
+    (root / "loose" / ".env").write_text("API_KEY=TOPSECRET\n")
+    (root / "loose" / "notes.txt").symlink_to(root / "loose" / ".env")
+    os.mkfifo(root / "loose" / "pipe")
+    (root / "broken").mkdir()
+    (root / "broken" / ".git").write_text("gitdir: /gone/nowhere\n")
+    (root / "loose" / "crlf.txt").write_bytes(b"import os\r\nx = 1\r\n")
+    (root / "loose" / "wide.txt").write_text("a" * 1500 + "END\n")
+    (repo / "app" / "[id]").mkdir(parents=True)
+    (repo / "app" / "[id]" / "page.py").write_text("needle_b\n")
+    (repo / "CLAUDE.md").symlink_to(root / "loose" / ".env")
+    c = code_server(root)
+    out = c.grep("needle_a", "proj")
+    check("proj/new.py:1:needle_a()" in out, f"grep in a repo finds a file not committed yet: {out}")
+    check("TOPSECRET" not in out, f"a CLAUDE.md that is a symlink to a secret isn't read: {out}")
+    out = c.grep("API_KEY", "loose")
+    check("TOPSECRET" not in out, f"nor a secret through a symlink with an ordinary name: {out}")
+    out = c.grep("needle", ".")
+    check("needle_a" in out and "not searched, git failed there: broken" in out,
+          f"a broken repo is skipped and named, the rest is searched: {out}")
+    out = c.grep("needle_b", "proj/app/[id]", "*.py")
+    check("proj/app/[id]/page.py:1:needle_b" in out, f"a folder with [ ] in its name, with a glob: {out}")
+    check("line cut: 1,503 characters" in c.read_file("loose/wide.txt"), "read_file says a line was cut")
+    change = c._plan_edit("loose/crlf.txt", "import os", "import os\nimport sys")
+    check(change.new == "import os\r\nimport sys\r\nx = 1\r\n", f"a CRLF file stays CRLF: {change.new!r}")
+    target = root / "loose" / "mode.sh"
+    target.write_text("old\n")
+    target.chmod(0o755)
+    c.write_atomic(target, b"new\n")
+    check(target.read_text() == "new\n" and st.S_IMODE(target.stat().st_mode) == 0o755
+          and not list(target.parent.glob(".mode.sh.*")), "a write goes through a temporary file and keeps the mode")
+
+
+@test
+def run_command_keeps_only_the_start_and_end_of_big_output():
+    # All of a command's output was kept in memory: `yes` writes GBs in its 2 minutes.
+    import ollama_web as o
+    data = fresh_dir("bigout")
+    hub = o.McpHub(mcp_config(data), auto_approve=True)
+    try:
+        (text, _), = hub.call_tools([("run_command", {"command": "head -c 30000000 /dev/zero | tr '\\0' x; echo; echo LAST"})])
+    finally:
+        hub.close()
+    check("bytes of output cut" in text and text.rstrip().endswith("LAST") and len(text) < 20000,
+          f"the start and the end: {len(text)} {text[-200:]!r}")
+
+
+@test
+def web_review_fixes():
+    # Found in a review (2026-12-10): pages came back with their code flattened, raw files read as HTML, GBK pages
+    # garbled, Chinese queries matching nothing, only a teaser <article>, and lazy pictures missed.
+    import web, pictures
+    page = "<p>Intro</p><pre>spec:\n  containers:\n    - name: app</pre><p>After</p>"
+    check("spec:\n  containers:\n    - name: app" in web.html_text(page), f"<pre> keeps its indentation: {web.html_text(page)!r}")
+    old = web.http_fetch
+    try:
+        web.http_fetch = lambda url, data=None, timeout=20: (b"#include <stdio.h>\nint main() {\n    return 0;\n}\n", "text/plain", None)
+        check(web.page_text("https://x/a.c") == "#include <stdio.h>\nint main() {\n    return 0;\n}",
+              f"a raw file comes back as it is: {web.page_text('https://x/a.c')!r}")
+        web.http_fetch = lambda url, data=None, timeout=20: ("<html><meta charset='gbk'><p>上海的人口</p>".encode("gbk"), "text/html", None)
+        check(web.page_text("https://x/") == "上海的人口", f"the page's own charset: {web.page_text('https://x/')!r}")
+        web.http_fetch = lambda url, data=None, timeout=20: (b"\x89PNG\r\n\x1a\n\0\0\0", "image/png", None)
+        try:
+            web.page_text("https://x/p.png")
+            check(False, "a picture isn't read as text")
+        except web.ToolError as e:
+            check("not a page with text" in str(e), str(e))
+    finally:
+        web.http_fetch = old
+    text = "\n\n".join(["无关的段落。" * 30] * 5 + ["上海的人口是两千四百万。"] + ["其他内容。" * 30] * 5)
+    found = web._excerpts(text, "上海人口")
+    check(found and "两千四百万" in found, f"a Chinese query finds its passage: {found and found[:200]!r}")
+    both = web.html_text("<article>Related: other</article><article>The real body</article>")
+    check("The real body" in both, f"several <article>s are all kept: {both!r}")
+    lazy = pictures.page_pictures('<img src="data:image/gif;base64,R0" data-src="/big.jpg" alt="Big">', "https://x/")
+    check(lazy == [("Big", "https://x/big.jpg")], f"a lazy picture's real address: {lazy}")
 
 
 @test
@@ -2234,7 +2473,7 @@ def instruction_files_stay_whole_in_big_results():
     capped = o.cap_result(big)
     check(capped.endswith("LAST RULE\n[end of ~/code/p/OLLAMA.md]") and "[truncated: 19,000 chars total" in capped
           and len(capped) < o.MAX_TOOL_RESULT_CHARS + 100, f"cut around the block: {len(capped)} {capped[-300:]!r}")
-    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls: [])
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls, done=None: [])
     _, messages = run_answer([[("t", {}), ("t", {})]], hub, {"t": lambda args: big})
     first, second = [m["content"] for m in messages if m["role"] == "tool"]
     check(first.endswith("LAST RULE\n[end of ~/code/p/OLLAMA.md]") and "[Instructions in" not in second
@@ -2251,7 +2490,7 @@ def a_page_a_command_fetched_counts_as_web_content():
     import types
     for command, fetched in (("curl -s https://example.com/page", True), ("ls -la", False)):
         hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world={"run_command"},
-                                    web_seen=False, call_tools=lambda calls: [("output", [])] * len(calls))
+                                    web_seen=False, call_tools=lambda calls, done=None: [("output", [])] * len(calls))
         run_answer([[("run_command", {"command": command})]], hub)
         check(hub.web_seen is fetched, f"{command}: web_seen {hub.web_seen}")
 
@@ -2263,7 +2502,7 @@ def tools_run_in_the_order_asked():
     import types
     order = []
     hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(),
-                                call_tools=lambda calls: [order.append(name) or (name, []) for name, _ in calls])
+                                call_tools=lambda calls, done=None: [order.append(name) or (name, []) for name, _ in calls])
     run_answer([[("edit_file", {}), ("t", {}), ("read_file", {}), ("list_dir", {})]], hub,
                {"t": lambda args: order.append("t") or "ok"})
     check(order == ["edit_file", "t", "read_file", "list_dir"], f"in order: {order}")
@@ -2287,7 +2526,7 @@ def a_failing_built_in_tool_doesnt_end_the_answer():
     def broken(args):
         raise http.client.IncompleteRead(b"half", 100)
 
-    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls: [])
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls, done=None: [])
     cfg = o.ModelConfig("fake", [], False, True, "30m", 131072)
     run = lambda tool: o.answer(hub, cfg, [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}],
                                 False, local_tools={"t": tool})
@@ -2420,7 +2659,7 @@ def a_step_that_reads_the_whole_chat_again_says_so():
             done["prompt_eval_cached_count"] = cached
         yield done
 
-    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls: [])
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls, done=None: [])
     cfg = o.ModelConfig("fake", [], False, True, "30m", 131072)
     thinking = o.dataclasses.replace(cfg, think=True)
     messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}]

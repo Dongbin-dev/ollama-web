@@ -137,7 +137,11 @@ class _Pictures(HTMLParser):
             sizes = [int(v) for k in ("width", "height") if (v := a.get(k, "")).isdigit()]
             if any(s < MIN_PAGE_PICTURE for s in sizes):
                 return
-            src = a.get("src") or a.get("data-src")
+            src = a.get("src")
+            if not src or src.startswith("data:"):  # lazy loading: a placeholder until it scrolls into view
+                srcset = a.get("srcset") or a.get("data-srcset") or ""
+                src = (a.get("data-src") or a.get("data-lazy-src") or a.get("data-original")
+                       or (srcset.split(",")[0].split() or [""])[0])
             self._add(a.get("alt") or Path(urllib.parse.urlparse(src or "").path).name, src)
 
 

@@ -57,8 +57,9 @@
   (interactive)
   (vterm-send-key "<left>" t))
 
-(defconst ollama-web--thought-line "▸ thought for [0-9]+s"
-  "How the chat marks a step's thinking, which it doesn't show.")
+(defconst ollama-web--thought-line "^\\(?:  helper ›\\)?▸ thought for [0-9]+s\\(?: (click to show)\\)?[ \t]*$"
+  "How the chat marks a step's thinking, which it doesn't show.
+The whole line, so an answer that quotes one doesn't count.")
 
 (defconst ollama-web--thoughts-kept 1000
   "How many thinkings a chat's buffer keeps.")
@@ -116,10 +117,15 @@ Elsewhere a click does what it does in vterm."
   (interactive)
   (vterm-send-key "o" nil nil t))
 
+(defun ollama-web--unless-copy-mode (command)
+  "COMMAND, or nil (so the key does what it does elsewhere) in `vterm-copy-mode'."
+  (unless (bound-and-true-p vterm-copy-mode) command))
+
 (defvar ollama-web-keys-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map [S-right] #'ollama-web-think-more)
-    (define-key map [S-left] #'ollama-web-think-less)
+    ;; Not in `vterm-copy-mode', where Shift+arrows select text.
+    (define-key map [S-right] '(menu-item "" ollama-web-think-more :filter ollama-web--unless-copy-mode))
+    (define-key map [S-left] '(menu-item "" ollama-web-think-less :filter ollama-web--unless-copy-mode))
     (define-key map [mouse-1] #'ollama-web-click)
     (define-key map (kbd "C-c C-o") #'ollama-web-show-thinking)
     map)
@@ -176,7 +182,9 @@ continues the most recent one."
         (kill-buffer old))  ; a chat that has exited
       ;; OLLAMA_WEB_EMACS: this buffer keeps the chat's thinking and has the click, so the chat hands it over.
       (let ((vterm-shell (concat ollama-web-command (if resume " --resume" "")))
-            (vterm-environment (cons "OLLAMA_WEB_EMACS=1" vterm-environment)))
+            (vterm-environment (cons "OLLAMA_WEB_EMACS=1" vterm-environment))
+            ;; From a remote (TRAMP) buffer vterm would open a shell there instead of the chat.
+            (default-directory (if (file-remote-p default-directory) (expand-file-name "~/") default-directory)))
         (setq buf (vterm ollama-web-buffer-name)))
       (with-current-buffer buf
         (ollama-web-keys-mode 1)))
@@ -194,11 +202,12 @@ labeled with its file and lines; type a question after it."
   (let* ((text (string-trim-right (buffer-substring-no-properties beg end)))
          (where (if buffer-file-name
                     (format "From %s, lines %d-%d:" (abbreviate-file-name buffer-file-name)
-                            (line-number-at-pos beg)
+                            (line-number-at-pos beg t)  ; t: the file's lines, also in a narrowed buffer
                             ;; A region ending at the start of a line doesn't include that line.
                             (line-number-at-pos (if (and (> end beg) (save-excursion (goto-char end) (bolp)))
                                                     (1- end)
-                                                  end)))
+                                                  end)
+                                                t))
                   (format "From the buffer %s:" (buffer-name)))))
     (deactivate-mark)
     (ollama-web--send (concat where "\n" text "\n"))))
@@ -227,7 +236,8 @@ can, so only image files in `ollama-web-pictures-directory' are shown."
      ((not (display-images-p))
       (call-process ollama-web-picture-viewer nil 0 nil file))  ; 0: don't wait for it
      (t
-      (let ((buf (find-file-noselect file)))
+      ;; No "File is large, really open?" question: it would come in vterm's redraw, where it doesn't show.
+      (let ((buf (let ((large-file-warning-threshold nil)) (find-file-noselect file))))
         (with-current-buffer buf
           (unless (derived-mode-p 'image-mode)
             (image-mode)))  ; an SVG can open as XML text

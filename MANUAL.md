@@ -45,6 +45,9 @@ Optional:
 | Use it in a terminal | `ollama-web` (add `--dangerously-skip-permissions` to match Emacs) |
 | Quit | `/bye` or Ctrl-D. It prints the chat's ID, for `ollama-web --resume ID` |
 
+While the model works, the Mac doesn't go to sleep by itself, so a long task goes on while you're away. Keep the
+lid open: closing it still puts the Mac to sleep.
+
 To get a new version after a change, quit with `/bye` and open it again. The first start after a change to
 `requirements.txt` installs the new packages by itself.
 
