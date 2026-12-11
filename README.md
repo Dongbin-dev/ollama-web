@@ -183,24 +183,31 @@ The context is 128k tokens (Ollama's own default here is 32k). `/context SIZE` (
 also re-reads more slowly when it isn't cached (qwen3.8 27B: ~140 tokens/s at the start, ~85 by 60k tokens, so a
 75k-token chat takes ~13 minutes before the answer starts; qwen4 read and answered a 98k-token one in ~5 minutes;
 ollama-web waits up to an hour for Ollama's first reply). Ollama drops its copy of a chat when memory runs low;
-when a step then reads the chat again for a minute or more, a dim line says so. That's why a chat is kept under
-32k tokens whatever the context (`--compact-at TOKENS`; 0 = only near the context's end): reading it again then
-takes qwen3.8 27B ~4 minutes, not ~10 at 64k or ~14 at 82k. Once a chat fills 70% of the context (or nears 32k), each answer
-ends with how full it is. At 85% (or past 32k) ollama-web first cuts the old tool results (long command output, file reads, images) down
-to a short start and end, leaving the questions, answers, decisions and findings word for word; if that
-doesn't free enough room it is compacted automatically, because past 100% Ollama silently drops the oldest
-messages. A long chain of tool calls stops before it would overflow (or once it passes 32k), keeping its results; the
-chat is shortened or compacted and the model goes on by itself (up to 6 times in a row; Ctrl-C stops it). The summary keeps the findings it gave you and marks each conclusion checked or unchecked.
+when a step then reads the chat again for a minute or more, a dim line says so. `--compact-at TOKENS` (default
+128k, the context's size; 0 = only near the context's end, whatever its size) keeps a chat under that many tokens:
+lower makes that re-read shorter (qwen3.8 27B: ~4 minutes at 32k, ~10 at 64k, ~14 at 82k), but at 32k a long code
+task on qwen4 compacted every few minutes, each summary losing detail. Once a chat fills 70% of the context (or
+nears `--compact-at`), each answer ends with how full it is. At 85% (or past `--compact-at`) ollama-web first cuts the old tool results (long command output, file reads, images) down
+to a short start and end and drops the model's thinking at the older steps (about half of a long task's chat),
+leaving the questions, answers, tool calls, decisions and findings word for word; the last 2 questions stay
+whole, and of a long task the last 8 steps. If that doesn't bring the chat back under 70%, nothing is cut and it
+is compacted automatically, because past 100% Ollama silently drops the oldest messages. A long chain of tool calls stops before it would overflow (or once it passes `--compact-at`), keeping its results; the
+chat is shortened or compacted and the model goes on by itself, as often as it takes to finish (Ctrl-C stops it; a
+message you type reaches it at its next step). The summary keeps the findings it gave you and marks each conclusion checked or unchecked;
+the model goes on with the summary's next step, building on what it marks checked (qwen4 had spent whole stretches
+re-checking it).
 `/compact` summarizes the chat any time (it doesn't cut first), and the model continues from the summary
 (the full chat stays in `/resume`).
 
-Cutting old tool results re-reads the chat from the first cut result on, ~5 minutes for 40k tokens at
-qwen3.8 27B's ~100-130 tokens/s; it runs only where compaction would have run, about once per long task.
+Cutting re-reads the chat from the first cut on (qwen4 on the M4 Pro: 89k tokens in about 2.5 minutes; qwen3.8 27B:
+~5 minutes for 40k); it runs only where compaction would have run, and only when it frees enough room, so a chat
+that is compacted anyway isn't re-read first.
 
   For a task of 3 or more steps, the model keeps its plan in a built-in `update_plan` tool (`/tools` lists it):
   it calls it at the start and again as a step starts or finishes, sending the whole list each time. The plan
   shows as `✓`/`▶`/`·` lines, is saved with the chat, and—because ollama-web keeps it, not the model—comes back
-  after compaction, so a long task keeps its place even when the chat is summarized.
+  after compaction, so a long task keeps its place even when the chat is summarized. Every 25 tool calls the
+  checkpoint shows the plan again, so the model updates a step it finished.
 
   For a question that needs more than about 5 files read (survey a folder, find every place a value is set), the
   model is told to hand it to a built-in `ask_helper` tool instead of reading them itself (`/tools` lists it). The helper runs a second model loop in its own fresh

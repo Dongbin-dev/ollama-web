@@ -83,16 +83,18 @@ MAX_NOTES_CHARS = 4000
 DEFAULT_MODEL = "qwen4:35b-a3b-nvfp4"
 # Ollama defaults to 32k here. qwen4 keeps ~20 KB per token of context (10 full-attention layers x 2 KV heads
 # x 256 x 2 bytes x K+V), so a full 128k chat adds ~2.5 GB (qwen3.8 27B: ~64 KB, ~8 GB); the MLX runner allocates it
-# as the chat grows, and chats compact at DEFAULT_COMPACT_AT anyway. 128k holds a big paste or many files; /context
+# as the chat grows. 128k holds a big paste or many files; /context
 # changes it.
 DEFAULT_CONTEXT = 131072
 OLLAMA_HOST = "http://127.0.0.1:11434"
 CONTEXT_WARN = 0.7  # show how full the context is once a conversation fills this share of it
 AUTO_COMPACT = 0.85  # compact automatically past this, leaving room for the next turn's tool results
-# Ollama drops its copy of a chat when memory runs low, and then reads it all again: for qwen3.8 27B ~4 minutes
-# at 32k tokens, ~10 at 64k, ~14 at 82k (qwen4 read and answered 98k in ~5). So the chat is shortened or compacted
-# once it passes this, whatever the context.
-DEFAULT_COMPACT_AT = 32768
+# The chat is shortened or compacted once it passes this, whatever the context; with the 128k context that comes at
+# AUTO_COMPACT (~111k) first. It was 32k, because Ollama drops its copy of a chat when memory runs low and then reads
+# it all again (qwen3.8 27B: ~4 minutes at 32k tokens, ~10 at 64k, ~14 at 82k; qwen4 read and answered 98k in ~5).
+# But on qwen4 a long code task then compacted every 2-4 minutes, each summary losing detail, and stopped after 6
+# of them, the limit then (2026-12-10), so the user chose 128k.
+DEFAULT_COMPACT_AT = 131072
 
 
 def compact_point(compact_at, limit):
@@ -1256,16 +1258,25 @@ SHORTEN_OVER = 1500  # an old tool result longer than this is cut to its start a
 SHORTEN_KEEP = 600  # characters kept from the start of an old tool result
 SHORTEN_KEEP_TAIL = 300  # characters kept from its end
 SHORTEN_KEEP_TURNS = 2  # the last 2 user turns are left whole; only older tool results are cut
-MAX_AUTO_CONTINUES = 6  # times in a row a stopped tool loop goes on by itself (~150k tokens of work at 32k)
-AUTO_CONTINUE = ("Continue the task from where you stopped. (The chat was just compacted to make room. Check the "
-                 "summary's unchecked points in the code before you build on them.)")
-AUTO_CONTINUE_SHORTENED = ("Continue the task from where you stopped. (The chat's old tool results were just cut to "
-                           "make room, word for word otherwise. Pick up where you left off.)")
+# ... and of them at most the last 8 steps: a long task is one turn. On a qwen4 task (2026-12-10) the model's thinking
+# at each step was ~45% of the chat when it was compacted, and the old tool results most of the rest.
+SHORTEN_KEEP_STEPS = 8
+# After a compaction qwen4 re-checked what its summary marked checked ("to verify the summary's claims"): one 23-minute
+# stretch of a task (2026-12-10) re-read files and re-rendered images, changed nothing, and was compacted again.
+AUTO_CONTINUE = ("Continue the task from where you stopped, with the summary's next step. (The chat was just compacted "
+                 "to make room. What the summary marks checked was checked: build on it. Re-read only the code you "
+                 "are about to change, and check an unchecked point when your next step depends on it.)")
+AUTO_CONTINUE_SHORTENED = ("Continue the task from where you stopped. (To make room, the chat's old tool results were "
+                           "just cut and your thinking at its older steps removed; the rest is word for word. Pick up "
+                           "where you left off.)")
 CHECKPOINT_EVERY = 25  # tool calls in one answer after which the model is asked to sum up what it knows
 CHECKPOINT = ("\n\n[ollama-web: {n} tool calls since the user's last message. Before the next one, tell the user "
               "in 2-4 lines what you now think, the file:line or tool result behind each part, and what is still "
               "unchecked. If your recent checks didn't confirm it, re-read the code instead of building more tools "
               "or tests.]")
+# Added to the checkpoint when the model keeps a plan: qwen4 left one step "doing" for 2 hours of a task while it
+# made the step's changes, and the stale plan came back after each compaction (2026-12-10).
+PLAN_CHECK = "\n[ollama-web: your plan (update_plan) says: {plan}. If that's out of date, update it.]"
 # The first file change of an answer waits for the model to say why: in a replay of a real debugging chat, a
 # model asked this way named the cause, and with thinking it also chose the right fix (without, a wrong one).
 BEFORE_CHANGE = ("[ollama-web: not run yet. Before your first change for this request, tell the user in 2-4 lines "
@@ -1470,7 +1481,7 @@ def run_update_plan(chat, args):
 
 def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tools_off=False, think_first=False,
            think_at_checks=False, local_tools=None, prefix="", max_tools=None, stop_at=None, on_text=None,
-           on_thought=None, take_queued=None):
+           on_thought=None, take_queued=None, plan=None):
     """Run model turns until it stops calling tools; prints output as it streams.
 
     local_tools: ollama-web's own tools (name -> function(args) -> text, or (text, base64 images)), run instead
@@ -1482,6 +1493,7 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     on_thought: called with each step's thinking and its seconds; only a line shows it (Thinking).
     take_queued: returns the user messages queued while the model worked (Chat._take_queued); they follow a
     tool step's results, so the model reads them before it goes on (and can change course).
+    plan: returns the task's plan (Chat.plan, kept by update_plan); the checkpoint shows it (PLAN_CHECK).
     max_tools: at most this many tool calls. A call past it gets "tools are off" back (the tool list stays
     unchanged, so the cache stays) and the answer ends at once with "stopped_for_tools", so the caller can ask
     for the answer: a model that wants more tools rarely writes one by itself (a helper asked twice more).
@@ -1495,7 +1507,8 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     Returns the last turn's stats, with "estimated_tokens": the conversation's size including tool results
     the model hasn't read yet. If tool results would fill the context (context_limit tokens), it stops
     before asking the model again, so Ollama doesn't silently drop the start of the chat mid-answer; also
-    once the chat passes stop_at tokens (--compact-at), so it is compacted before a re-read gets long.
+    once the chat passes stop_at tokens (where after_answer compacts it: --compact-at, or 85% of the context),
+    so the tool results are kept and the model goes on after the compaction.
     """
     refused, used, explained, changed, done_checked, think_now = 0, 0, False, False, False, think_first
     while True:
@@ -1643,25 +1656,31 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
         if (used + len(calls)) // CHECKPOINT_EVERY > used // CHECKPOINT_EVERY:
             # A long chain of tool calls can follow a wrong idea for hours; make the model step back and say.
             messages[-1]["content"] += CHECKPOINT.format(n=used + len(calls))
+            steps = plan() if plan else None
+            if steps:
+                messages[-1]["content"] += PLAN_CHECK.format(
+                    plan="; ".join(f"{s['status']}: {s['step']}" for s in steps))
             think_now = think_at_checks
         used += len(calls)
-        for message in take_queued() if take_queued else ():
-            messages.append(message)
-            added += rough_tokens(message)
-            think_now = think_at_checks  # the user steering: a step that decides much
         stats["estimated_tokens"] += added
         tokens = stats["estimated_tokens"]
         full = context_limit and tokens >= TOOL_LOOP_STOP * context_limit
         if full or (stop_at and tokens >= stop_at):
+            # What the user typed meanwhile stays queued: compacting now would bury it in the summary, under
+            # "Continue the task" (e.g. "please pause"). It comes at the next step after that, or as the next message.
             if full:
                 print(f"{RED}[stopped before the next step: with these tool results the chat is ~"
                       f"{tokens / context_limit:.0%} of the context. They're kept]{RESET}")
             else:
                 print(f"{DIM}[paused before the next step: with these tool results the chat is ~{tokens:,} "
-                      f"tokens, past --compact-at {stop_at:,}. They're kept]{RESET}")
+                      f"tokens, past {stop_at:,}, where it is compacted. They're kept]{RESET}")
             stats["stopped_for_context"] = True  # after_answer compacts the chat and goes on
             stats["tool_calls"] = used
             return stats
+        for message in take_queued() if take_queued else ():
+            messages.append(message)
+            stats["estimated_tokens"] += rough_tokens(message)
+            think_now = think_at_checks  # the user steering: a step that decides much
 
 
 def drop_unreadable_images(messages, turn_start):
@@ -2287,8 +2306,9 @@ class Chat:
             stats = answer(self.hub, self.cfg, self.messages, self.opts.verbose, self.markdown,
                            self.loaded_context or self.cfg.num_ctx, think_first=hard,
                            think_at_checks=self.auto_think, local_tools=self.local_tools,
-                           stop_at=self.opts.compact_at, on_text=self.speaker.feed, on_thought=self._thought,
-                           take_queued=self._take_queued)
+                           stop_at=compact_point(self.opts.compact_at, self.loaded_context or self.cfg.num_ctx),
+                           on_text=self.speaker.feed, on_thought=self._thought,
+                           take_queued=self._take_queued, plan=lambda: self.plan)
         except BaseException as e:
             turn = range(turn_start, len(self.messages))
             check = next((i for i in turn if self.messages[i] == {"role": "user", "content": DONE_CHECK}), None)
@@ -2433,11 +2453,15 @@ class Chat:
               f"/resume still has the full chat]{RESET}")
         self.warm_up()
 
-    def shorten_old_results(self):
-        """Cut bulky old tool results (long command output, file reads, images) to a short start and end,
-        leaving the last SHORTEN_KEEP_TURNS user turns whole. Questions, answers, decisions and findings stay
-        word for word, which a summary loses. The full chat moves to a new ID (as compact does).
-        Returns (whether it cut anything, tokens saved, as rough_tokens() counts them).
+    def shorten_old_results(self, needed=0):
+        """Cut what is bulky in the older part of the chat: long tool results (command output, file reads) to a
+        short start and end, images, and the model's thinking at each step. The last SHORTEN_KEEP_TURNS user
+        turns are left whole, and of them at most the last SHORTEN_KEEP_STEPS steps (a long task is one turn).
+        Questions, answers, tool calls, decisions and findings stay word for word, which a summary loses.
+        Nothing changes unless it saves more than needed tokens: Ollama reads the chat again from the first cut
+        on, which compacting the unchanged chat wouldn't need (at 15:48 on 2026-12-10 a cut too small to help
+        made the summary re-read 89k tokens first, 3 minutes). The full chat moves to a new ID (as compact does).
+        Returns (whether it cut anything, tokens it saves or would save, as rough_tokens() counts them).
         """
         # The second-to-last real user message: skip ollama-web's own notes (e.g. the checkpoint, done-check)
         # and the compacted summary, so its turn stays whole. The last 2 user turns are left alone, so only
@@ -2445,26 +2469,31 @@ class Chat:
         real = [i for i, m in enumerate(self.messages)
                 if m.get("role") == "user" and not ollama_note(m)
                 and not m.get("content", "").startswith(SUMMARY_PREFIX)]
-        from_index = real[-SHORTEN_KEEP_TURNS] if len(real) > SHORTEN_KEEP_TURNS else 0
-        results, saved = 0, 0
-        for m in self.messages[:from_index]:
-            if m.get("role") != "tool":
-                continue
-            before, text = rough_tokens(m), m.get("content", "") or ""
-            new = _shorten_result(text)
-            if m.get("images"):
-                del m["images"]
-                new = f"{new}\n[image removed to save room]" if new else "[image removed to save room]"
-            if new != text:
-                m["content"] = new
-                saved += before - rough_tokens(m)
-                results += 1
-        if results:
-            self._move_full_chat()
-            self.partial = False
-            self.tokens = max(0, self.tokens - saved)
-            self.save()
-        return (results > 0, saved)
+        steps = [i for i, m in enumerate(self.messages) if m.get("role") == "assistant"]
+        from_index = max(real[-SHORTEN_KEEP_TURNS] if len(real) > SHORTEN_KEEP_TURNS else 0,
+                         steps[-SHORTEN_KEEP_STEPS] if len(steps) > SHORTEN_KEEP_STEPS else 0)
+        cuts = []  # (index, the message as it becomes)
+        for i, m in enumerate(self.messages[:from_index]):
+            new = dict(m)
+            if m.get("role") == "tool":
+                new["content"] = _shorten_result(m.get("content", "") or "")
+                if new.pop("images", None):
+                    new["content"] = (f"{new['content']}\n[image removed to save room]" if new["content"]
+                                      else "[image removed to save room]")
+            elif m.get("role") == "assistant":
+                new.pop("thinking", None)
+            if new != m:
+                cuts.append((i, new))
+        saved = sum(rough_tokens(self.messages[i]) - rough_tokens(new) for i, new in cuts)
+        if not cuts or saved <= needed:
+            return False, saved
+        for i, new in cuts:
+            self.messages[i] = new
+        self._move_full_chat()
+        self.partial = False
+        self.tokens = max(0, self.tokens - saved)
+        self.save()
+        return True, saved
 
     def resume(self, arg):
         found = find_chat(arg) if arg else None
@@ -2959,16 +2988,15 @@ def _shorten_result(text):
 
 def after_answer(session, stats):
     """Check the context after an answer. If a tool loop stopped only to make room, it goes on by itself once
-    the chat is shortened or compacted (MAX_AUTO_CONTINUES times in a row at most; Ctrl-C stops it)."""
-    for continues in range(MAX_AUTO_CONTINUES + 1):
-        if stats is None:
-            return
+    the chat is shortened or compacted, as often as it takes to finish the task: the user may be away (it stopped
+    after 6 in a row until 2026-12-10). Ctrl-C stops it; a message typed meanwhile reaches the model at its next
+    step, and the model is asked to sum up every CHECKPOINT_EVERY tool calls."""
+    while stats is not None:
         made_room, mode = check_context(session, stats)
         if not stats.get("stopped_for_context"):
             return
-        if not made_room or continues == MAX_AUTO_CONTINUES:
-            why = "" if made_room else " once the chat is compacted (/compact)"
-            print(f"{DIM}[say \"continue\" to go on{why}]{RESET}")
+        if not made_room:
+            print(f"{DIM}[say \"continue\" to go on once the chat is compacted (/compact)]{RESET}")
             return
         print(f"{DIM}[continuing after {mode}; Ctrl-C stops]{RESET}")
         stats = session.ask(AUTO_CONTINUE if mode == "compacted" else AUTO_CONTINUE_SHORTENED)
@@ -2976,8 +3004,8 @@ def after_answer(session, stats):
 
 def check_context(session, stats):
     """After an answer: say how full the context is, and free room before Ollama starts dropping the chat.
-    Cutting old tool results keeps the chat word for word, so it is tried first; compact (a summary) is the
-    fallback. Returns (whether it made room, "shortened" or "compacted", or (False, None))."""
+    Cutting old tool results and the model's old thinking keeps the chat word for word, so it is tried first;
+    compact (a summary) is the fallback. Returns (whether it made room, "shortened" or "compacted", or (False, None))."""
     usage = context_usage(session.cfg.name, stats)
     if not usage:
         return False, None
@@ -2991,14 +3019,15 @@ def check_context(session, stats):
     by_context = point == AUTO_COMPACT * limit  # else --compact-at comes first
     full = f"context {used / limit:.0%} full" if by_context else f"chat at {used:,} tokens"
     if used >= point:
-        # Cutting old tool results keeps the chat word for word; compact (a summary) is the fallback.
-        shortened, saved = session.shorten_old_results()
-        if shortened and used - saved < point * CONTEXT_WARN / AUTO_COMPACT:
-            print(f"{DIM}[{full}: shortened ~{saved:,} tokens of old tool results "
+        # Cutting old tool results and thinking keeps the chat word for word; compact (a summary) is the fallback.
+        # It cuts only if that brings the chat under CONTEXT_WARN, so it isn't cut again at the next answer.
+        shortened, saved = session.shorten_old_results(needed=used - point * CONTEXT_WARN / AUTO_COMPACT)
+        if shortened:
+            print(f"{DIM}[{full}: shortened the chat by ~{saved:,} tokens (old tool results and thinking) "
                   f"instead of summarizing; /compact summarizes]{RESET}")
             return True, "shortened"
         if by_context:
-            print(f"{RED}[context {used / limit:.0%} full ({used:,} of {limit:,} tokens): compacting the chat so "
+            print(f"{DIM}[context {used / limit:.0%} full ({used:,} of {limit:,} tokens): compacting the chat so "
                   f"Ollama doesn't silently drop its start; /resume keeps the full chat]{RESET}")
         else:
             print(f"{DIM}[chat at {used:,} tokens, past --compact-at {point:,}: compacting it so a re-read stays "
@@ -3213,9 +3242,10 @@ def main():
                     help=f"Context size in tokens for this session (default: what /context chose last, else "
                          f"{DEFAULT_CONTEXT}); longer chats re-read more slowly")
     ap.add_argument("--compact-at", type=int, default=DEFAULT_COMPACT_AT, metavar="TOKENS",
-                    help=f"Shorten or compact the chat once it passes this many tokens (default {DEFAULT_COMPACT_AT}; "
-                         "0 = only when the context is nearly full), so reading it again after Ollama drops its copy "
-                         "takes ~4 minutes at 32k instead of ~10 at 64k")
+                    help=f"Shorten or compact the chat once it passes this many tokens (default {DEFAULT_COMPACT_AT}, "
+                         "the context's size: so when the context is 85%% full; 0 = only then, whatever the context). "
+                         "Lower keeps a re-read short after Ollama drops its copy of the chat (qwen4: ~5 minutes at "
+                         "98k), but compacts long tasks often")
     ap.add_argument("--plain", action="store_true", help="Print answers as written, without Markdown formatting")
     ap.add_argument("--private", action="store_true", help="Don't save this chat or what you type (/private toggles it)")
     ap.add_argument("--notify-after", type=float, default=45, metavar="SECONDS",

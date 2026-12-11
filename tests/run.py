@@ -1957,6 +1957,20 @@ def undo_takes_back_this_sessions_change():
 
 @test
 def context_guard_and_compaction():
+    import contextlib, types
+    import ollama_web as o
+    # A long task goes on by itself however often the chat must be compacted (it stopped after 6 in a row).
+    asked = []
+    chat = types.SimpleNamespace(ask=lambda text: asked.append(text) or {"stopped_for_context": len(asked) < 9})
+    real = o.check_context
+    o.check_context = lambda session, stats: (True, "compacted")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            o.after_answer(chat, {"stopped_for_context": True})
+    finally:
+        o.check_context = real
+    check(len(asked) == 9 and asked[0] == o.AUTO_CONTINUE and 'say "continue"' not in said.getvalue(),
+          f"it goes on until the task is done: {len(asked)} {said.getvalue()[-300:]!r}")
     data = fresh_dir("context")
     _, out = session(data, [STARTUP, ("bigtool\r", 3), BYE], "--config", str(mcp_config(data)), "--yes", "--context", "2048")
     check("[stopped before the next step" in out and "compacted" in out, "a tool loop stops before overflowing, then compacts")
@@ -2018,6 +2032,16 @@ def compact_at_compacts_long_before_the_context_is_full():
                      "--context", "65536", "--compact-at", "0")
     check("(64k context)" in out and "paused before" not in out and "compacting" not in out,
           f"--compact-at 0 leaves the chat alone until the context is nearly full: {out[-900:]}")
+    import ollama_web as o
+    # The default (128k, the context's size) compacts at 85% of the context, and a tool loop pauses there (dim),
+    # not only at TOOL_LOOP_STOP's 92% (red), which is for one result that jumps past both.
+    data = fresh_dir("compact-at-default")
+    _, out = session(data, [STARTUP, ("bigtool\r", 3), BYE], "--config", str(mcp_config(data)), "--yes",
+                     "--context", "2700")  # bigtool brings the chat to ~2,370 tokens: past 85%, under 92%
+    check("[paused before the next step" in out and ", where it is compacted" in out and "[stopped before" not in out
+          and "[continuing after compacted" in out and o.DEFAULT_COMPACT_AT == 131072,
+          f"by default a tool loop pauses where the chat is compacted (85%), then goes on: "
+          f"{[line for line in out.splitlines() if line.startswith(chr(27) + '[38;5;245m[')][-6:]}")
 
 
 @test
@@ -2073,6 +2097,43 @@ def context_shortens_old_results_before_compacting():
           f"a removed image frees ~800 tokens, as answer() counts it: 5000 -> {chat.tokens}")
     check(chat.messages[3]["content"].endswith("[image removed to save room]") and "characters cut" in chat.messages[3]["content"],
           f"a long result with an image is cut and still says its image was removed: {chat.messages[3]['content'][-80:]}")
+    # One long task is one turn (as after a compaction): its old steps lose their thinking and big results, its
+    # last SHORTEN_KEEP_STEPS steps stay whole. Before, nothing in such a turn was old, so it was always compacted.
+    import contextlib, copy
+    task = [{"role": "user", "content": o.SUMMARY_PREFIX + "\nnotes"}, {"role": "assistant", "content": "Understood."},
+            {"role": "user", "content": o.AUTO_CONTINUE}]
+    for k in range(12):
+        call = {"function": {"name": "read_file", "arguments": {"path": f"f{k}"}}}
+        task += [{"role": "assistant", "content": "", "thinking": f"t{k}" * 1000, "tool_calls": [call]},
+                 {"role": "tool", "tool_name": "read_file", "content": f"r{k}" * 1000}]
+    chat = types.SimpleNamespace(messages=[{"role": "system", "content": "S"}, *copy.deepcopy(task)], tokens=30000,
+                                 partial=False, _move_full_chat=lambda: None, save=lambda: None)
+    shortened, saved = o.Chat.shorten_old_results(chat, needed=10 ** 6)
+    check(not shortened and saved > 0 and chat.messages[1:] == task and chat.tokens == 30000,
+          "a cut that wouldn't free enough room changes nothing, so the summary reads the chat Ollama has cached")
+    shortened, saved = o.Chat.shorten_old_results(chat)
+    steps = [m for m in chat.messages if m.get("tool_calls")]
+    results = [m for m in chat.messages if m["role"] == "tool"]
+    check(shortened and [bool(m.get("thinking")) for m in steps] == [False] * 4 + [True] * 8
+          and ["cut to save room" in m["content"] for m in results] == [True] * 4 + [False] * 8
+          and [m["tool_calls"] for m in steps] == [m["tool_calls"] for m in task if m.get("tool_calls")]
+          and chat.messages[1:4] == task[:3] and chat.tokens == 30000 - saved,
+          f"the 4 oldest steps lose their thinking and results, the last 8 stay whole, the calls stay: "
+          f"{[(len(m.get('thinking', '')), len(r['content'])) for m, r in zip(steps, results)]}")
+    # check_context asks for a cut only big enough to bring the chat under CONTEXT_WARN; else it compacts.
+    asked = []
+    stub = types.SimpleNamespace(cfg=types.SimpleNamespace(name="m", num_ctx=1000), loaded_context=1000,
+                                 opts=types.SimpleNamespace(compact_at=0),
+                                 shorten_old_results=lambda needed: asked.append(needed) or (False, 50),
+                                 compact=lambda: asked.append("compact"))
+    real_usage, o.context_usage = o.context_usage, lambda model, stats: (900, 1000)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            made_room, mode = o.check_context(stub, {})
+    finally:
+        o.context_usage = real_usage
+    check(made_room and mode == "compacted" and abs(asked[0] - 200) < 1 and asked[1:] == ["compact"],
+          f"at 90% it needs ~200 tokens cut (to 70%), else compacts: {asked}")
 
 
 @test
@@ -2120,7 +2181,7 @@ def update_plan_tool():
           f"a step can't send escape sequences to the terminal: {shown.getvalue()!r}")
 
 
-def run_answer(steps, hub, local_tools=None):
+def run_answer(steps, hub, local_tools=None, plan=None):
     """ollama_web.answer() with the model's turns scripted: steps is a list of turns, each the tool calls
     [(name, arguments), ...] it makes; then it answers "DONE". Returns (stats, the chat's messages)."""
     import contextlib, io
@@ -2139,10 +2200,26 @@ def run_answer(steps, hub, local_tools=None):
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             stats = o.answer(hub, o.ModelConfig("fake", [], False, True, "30m", 131072), messages, False,
-                             local_tools=local_tools)
+                             local_tools=local_tools, plan=plan)
     finally:
         o.chat_stream = real
     return stats, messages
+
+
+@test
+def checkpoint_shows_the_plan():
+    # qwen4 left a step "doing" for hours while it made that step's changes; the checkpoint shows the plan.
+    import types
+    hub = types.SimpleNamespace(local_changes=set(), outside_reads=set(), open_world=set(), call_tools=lambda calls: [])
+    plan = [{"step": "read the code", "status": "done"}, {"step": "change it", "status": "doing"}]
+    _, messages = run_answer([[("t", {})]] * 25, hub, {"t": lambda args: "ok"}, plan=lambda: plan)
+    notes = [m["content"] for m in messages if m["role"] == "tool" and "tool calls since" in m["content"]]
+    check(len(notes) == 1 and notes[0].endswith(
+        "[ollama-web: your plan (update_plan) says: done: read the code; doing: change it. If that's out of date, "
+        "update it.]"), f"the checkpoint shows the plan: {notes}")
+    _, messages = run_answer([[("t", {})]] * 25, hub, {"t": lambda args: "ok"}, plan=lambda: [])
+    check(not any("your plan" in m["content"] for m in messages if m["role"] == "tool"),
+          "without a plan the checkpoint doesn't mention one")
 
 
 @test
@@ -2660,6 +2737,19 @@ def messages_typed_while_the_model_works_are_queued():
           and sent()[start:] == ["steerme", "look at b.txt"], f"the model gets it after the tool step: {out[-900:]}")
     check([m["role"] for m in saved] == ["user", "assistant", "tool", "user", "assistant"]
           and saved[3]["content"] == "look at b.txt", f"the chat keeps it where the model read it: {saved}")
+
+    # Queued at the step where the chat must be compacted: it stays queued, so the summary doesn't bury it under
+    # "Continue the task" (e.g. "please pause"); the model gets it after the compaction.
+    import ollama_web as o
+    data, start, first = fresh_dir("queue-compact"), len(sent()), len(OLLAMA.requests())
+    _, out = session(data, [STARTUP, ("steerbig\r", 1), ("please pause\r", 8), BYE], "--config", str(mcp_config(data)),
+                     "--yes", "--compact-at", "1500")
+    summaries = [r for r in OLLAMA.requests()[first:]
+                 if r["msgs"] and r["msgs"][-1][1].startswith(o.COMPACT_PROMPT[:40])]
+    after = sent()[start:]
+    check(summaries and not any(m[1] == "please pause" for r in summaries for m in r["msgs"])
+          and "please pause" in after and any(m.startswith("Continue the task") for m in after[:after.index("please pause")]),
+          f"not in the summary; after it: {after} {out[-700:]}")
 
     # A queued command waits until the answer is done, and so does what was queued after it.
     data, start = fresh_dir("queue-command"), len(sent())

@@ -10,6 +10,7 @@ Replies depend on the last user message:
   slow               waits 3 s first             Summarize...   a summary (/compact)
   steerme            waits 2.5 s, then update_plan; after its result "NOT STEERED", or "STEERED BY ..." when a
                      user message (queued while it worked) follows the result
+  steerbig           waits 2.5 s, then a command with ~7,000 characters of output, as bigtool
   thinkme            thinks for 1.2 s ("Let me THINK about it. ... Second LINE of thought."), then answers
   flaky              works, then fails the next time (for /retry)
   badimage           read_image pic.png, then fails like Ollama on an image it can't decode
@@ -184,6 +185,10 @@ class H(BaseHTTPRequestHandler):
             line({"message": {"role": "assistant", "content": "THOUGHT ANSWER"}}); return done()
         if last == "slow":
             time.sleep(3)
+        if last == "steerbig":
+            time.sleep(2.5)
+            call = {"function": {"name": "run_command", "arguments": {"command": "python3 -c 'print(\"s\" * 7000)'", "cwd": "."}}}
+            line({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}); return done(10)
         if last == "steerme":
             time.sleep(2.5)
             call = {"function": {"name": "update_plan", "arguments": {"steps": [{"step": "look", "status": "doing"}]}}}

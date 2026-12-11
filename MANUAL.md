@@ -122,7 +122,7 @@ without asking. Every change and command is printed, and `/undo` takes back file
 command did. Without that option it asks `Allow? [y/N]` first.
 
 Chats are saved by themselves after each answer, in `~/.ollama_web/chats/`. A long chat is made shorter
-by itself when it passes 32k tokens; `/resume` still has the full one.
+by itself when it fills 85% of the context (about 111k tokens); `/resume` still has the full one.
 
 ## When something goes wrong
 
