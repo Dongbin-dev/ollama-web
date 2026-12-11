@@ -1534,7 +1534,7 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
     asked once for the check behind each change (DONE_CHECK), so it can't end "fixed" untested. think_at_checks:
     think for those turns (and with think_first, for the first one), not for every step of a long chain of tool
     calls, which would take far longer. A step with no text and no tool call is asked again, up to EMPTY_RETRIES
-    times in a row, and isn't kept.
+    times in a row, and isn't kept; after that the answer ends with "stuck" (after_answer goes on with the task).
 
     Returns the last turn's stats, with "estimated_tokens": the conversation's size including tool results
     the model hasn't read yet. If tool results would fill the context (context_limit tokens), it stops
@@ -1596,6 +1596,10 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
             print(f"{DIM}{prefix}[the model's step came back empty; asking it again]{RESET}")
             think_now = thought_now
             continue
+        if empty:
+            print(f"{RED}{prefix}[the model's step came back empty {empty} times in a row]{RESET}")
+            stats.update(answer="", tool_calls=used, stuck=True)
+            return stats
 
         assistant = {"role": "assistant", "content": content}
         if thinking:
@@ -1606,15 +1610,11 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
         if not tool_calls:
             if changed and not tools_off and not done_checked:
                 done_checked = task["done_checked"] = True
-                empty = 0  # a new question
                 messages.append({"role": "user", "content": DONE_CHECK})
                 print(f"{DIM}[checking the changes before finishing]{RESET}")
                 think_now = think_at_checks
                 continue
-            if empty:
-                print(f"{RED}{prefix}[the model's answer came back empty {empty} times in a row; say \"continue\" to "
-                      f"go on]{RESET}")
-            elif not note:  # the note ended the answer's line
+            if not note:  # the note ended the answer's line
                 print()
             stats["answer"] = content
             stats["tool_calls"] = used
@@ -2218,6 +2218,8 @@ class Chat:
         self.pending_notes = []  # e.g. "[I undid ...]", added to the next message so the model knows
         self.task = {}  # what the current request has done, across its auto-continues (answer's task)
         self.continuing = False  # after_answer is going on with the task by itself
+        # After a failed request: what to send to go on from what was kept (_answer); None: send it again
+        self.go_on = None
         self.plan = []  # the current task plan, kept by update_plan and carried through compaction
         self.claude_session = None  # the Claude Code conversation /claude continues
         self.claude_mode = False  # /claude on: every message goes to Claude Code
@@ -2406,6 +2408,7 @@ class Chat:
     def ask(self, text, piped="", continuing=False):
         """Answer a message and save the chat (see _answer for failures). continuing: after_answer going on with
         the same request (its tool calls keep counting); else a new request."""
+        self.go_on = None
         if not continuing:
             self.task = {}
             point = compact_point(self.opts.compact_at, self.loaded_context or self.cfg.num_ctx)
@@ -2429,7 +2432,8 @@ class Chat:
         On an error or Ctrl-C: if tools already ran (files changed, commands ran), the turn is kept up to
         their results and self.partial is set, so the model knows on "continue" and nothing runs twice. If it
         came during the check after a finished answer (DONE_CHECK), the answer is kept. Otherwise the exchange
-        is dropped. The exception is raised either way.
+        is dropped. self.go_on says what to send to go on from there (None: the same again). The exception is
+        raised either way.
         """
         turn_start = len(self.messages)
         self.messages.append(message)
@@ -2456,9 +2460,10 @@ class Chat:
             if check is not None and not any(i > check for i in ran):
                 # The answer was done, and the user has read it: only its check goes, if no tool ran for it yet.
                 del self.messages[check:]
-                self.partial = False
+                self.partial, self.go_on = False, DONE_CHECK
             else:
                 self.partial = bool(ran)
+                self.go_on = CONTINUE if ran else None
                 del self.messages[ran[-1] + 1 if ran else turn_start:]
             # A queued message cut off with the rest goes back to the queue, so the prompt offers it again.
             TYPING.put_back([text for text, sent in self.delivered if not any(m is sent for m in self.messages)])
@@ -2744,6 +2749,7 @@ class Chat:
 
     def retry(self, arg):
         """Answer the last user message again, replacing the last answer. Returns the stats, or None."""
+        self.go_on = None
         if arg not in ("", "think"):
             print("usage: /retry [think]")
             return None
@@ -3141,23 +3147,77 @@ def _shorten_result(text):
     return short if len(short) < len(text) else text
 
 
-def after_answer(session, stats):
-    """Check the context after an answer. If a tool loop stopped only to make room, it goes on by itself once
-    the chat is shortened or compacted, as often as it takes to finish the task: the user may be away (it stopped
-    after 6 in a row until 2026-12-10). Ctrl-C stops it; a message typed meanwhile reaches the model at its next
-    step, and the model is asked to sum up every CHECKPOINT_EVERY tool calls."""
-    while stats is not None:
-        made_room, mode = check_context(session, stats)
-        if not stats.get("stopped_for_context"):
-            return
-        if not made_room:
-            print(f"{DIM}[say \"continue\" to go on once the chat is compacted (/compact)]{RESET}")
-            return
-        print(f"{DIM}[continuing{'' if mode == 'room' else ' after ' + mode}; Ctrl-C stops]{RESET}")
-        session.continuing = True  # if it fails, "continue" goes on (↑ would send the task's first message again)
-        stats = session.ask({"compacted": AUTO_CONTINUE, "shortened": AUTO_CONTINUE_SHORTENED}.get(mode, CONTINUE),
-                            continuing=True)
-        session.continuing = False
+class GoOn(Exception):
+    """after_answer: the task can't go on yet (the model's step came back empty again and again, or compacting
+    failed, and it has said why): wait and try again."""
+
+
+# Seconds after_answer waits before it goes on after a failure (e.g. while Ollama restarts its runner), then the
+# last one each time, until something works or Ctrl-C.
+RETRY_WAITS = (5, 15, 30, 60, 120, 300)
+
+
+def after_answer(session, stats=None, ask=None):
+    """Take a request to its end. stats: its first answer's; or ask: what gets it (lambda: session.ask(line)).
+    If a tool loop stopped only to make room, it goes on by itself once the chat is shortened or compacted, as
+    often as it takes to finish the task: the user may be away (it stopped after 6 in a row until 2026-12-10).
+    Ctrl-C stops it; a message typed meanwhile reaches the model at its next step, and the model is asked to sum
+    up every CHECKPOINT_EVERY tool calls.
+
+    With ask (the chat; a one-shot run stops at a failure), nothing in the middle waits for someone to say
+    "continue": the user may be away for hours (2026-12-11: Ollama's runner crashed after a 54-minute step at
+    02:00, and the task waited until morning). When a request fails (Ollama's runner crashed or restarted, a
+    summary failed, the model's step came back empty again and again), it says why, waits (RETRY_WAITS) and goes
+    on from what the chat kept (Chat.go_on: the model is told to continue; else the same request again). Only a
+    finished answer, Ctrl-C or a model that isn't installed any more (ModelMissing) end it."""
+    failures, keep_going = 0, ask is not None
+    while True:
+        try:
+            if ask:
+                stats = ask()
+                if stats is None:  # e.g. /retry with nothing to retry
+                    return
+                if stats.get("stuck"):  # the model's step came back empty EMPTY_RETRIES + 1 times; it said so
+                    raise GoOn
+                failures = 0
+                ask = None  # from here on, a failure tries this again, not the request
+            elif stats is None or stats.get("stuck"):  # a one-shot run (no ask) ends here
+                return
+            made_room, mode = check_context(session, stats)
+            if not stats.get("stopped_for_context"):
+                return
+            if not made_room:  # check_context said why
+                if not keep_going:
+                    print(f"{DIM}[say \"continue\" to go on once the chat is compacted (/compact)]{RESET}")
+                    return
+                raise GoOn
+            print(f"{DIM}[continuing{'' if mode == 'room' else ' after ' + mode}; Ctrl-C stops]{RESET}")
+            text = {"compacted": AUTO_CONTINUE, "shortened": AUTO_CONTINUE_SHORTENED}.get(mode, CONTINUE)
+            ask = lambda text=text: session.ask(text, continuing=True)
+            session.continuing = True  # if it fails, "continue" goes on (↑ would send the task's first message again)
+        except ModelMissing:
+            raise
+        except Exception as e:  # not KeyboardInterrupt: Ctrl-C stops, here as anywhere
+            if not keep_going:
+                if isinstance(e, GoOn):  # it said why
+                    return
+                raise
+            if not isinstance(e, GoOn):
+                print(f"{RESET}\n{RED}[error: {error_text(e)}]{RESET}")
+            failures += 1
+            wait = RETRY_WAITS[min(failures, len(RETRY_WAITS)) - 1]
+            print(f"{DIM}[going on by itself in {wait} s; Ctrl-C stops]{RESET}")
+            time.sleep(wait)
+            if isinstance(e, OllamaUnreachable):
+                try:
+                    start_ollama()  # e.g. the Ollama app quit
+                except OllamaError:
+                    pass  # it says so again at the next try
+            go_on = CONTINUE if isinstance(e, GoOn) and ask is not None else getattr(session, "go_on", None)
+            if ask is not None and go_on:  # a request failed after it kept something: go on from there
+                ask = lambda text=go_on: session.ask(text, continuing=True)
+            # else: ask is the same request again (none of it was kept), or None: compacting again
+            session.continuing = True
 
 
 def check_context(session, stats):
@@ -3352,18 +3412,18 @@ def chat(hub, opts, capabilities, resume=None):
         stopped, session.continuing = True, False
         awake = keep_awake() if turn else None  # until the task is done, also past each compaction (after_answer)
         try:
+            # The model's turns go on to the end without anyone there, past failures too (after_answer's ask).
             if cmd == "/retry":
-                stats = session.retry(arg.strip())
+                after_answer(session, ask=lambda: session.retry(arg.strip()))
             elif cmd == "/claude":
-                stats = session.claude(arg.strip())
+                after_answer(session, session.claude(arg.strip()))
             elif is_command:
                 session.command(cmd, arg.strip())
                 continue
             elif session.claude_mode:
-                stats = session.ask_claude(line)
+                after_answer(session, session.ask_claude(line))
             else:
-                stats = session.ask(line)
-            after_answer(session, stats)
+                after_answer(session, ask=lambda: session.ask(line))
             session.speaker.end()
             stopped = False
         except KeyboardInterrupt:

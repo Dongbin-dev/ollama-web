@@ -140,9 +140,11 @@ isn't installed, startup says so and lists the installed ones.
   is what turned a wrong fix into the right one. When it stops calling tools after changing files, it is
   asked once for the check behind each change (a test or run that would have failed without it), so it
   can't end "fixed" untested.
-- If Ollama fails mid-answer (e.g. it restarted), the chat shows the error and goes on: ↑ brings the
-  message back to send again. If tools had already run, their results are kept, so say "continue": also those of a
-  step stopped midway (Ctrl-C), whose other calls say they were stopped, so nothing runs twice unknowingly.
+- If Ollama fails mid-answer (e.g. its runner crashed or it restarted), the chat shows the error and goes on by
+  itself after a short wait (5 s, then longer each time, up to 5 minutes; Ctrl-C stops it), so a task doesn't wait
+  for you while you're away: the message is sent again if none of it was kept; if tools had already run, their
+  results are kept and the model is told to continue. After Ctrl-C, say "continue": the results of a step stopped
+  midway are kept too, and its other calls say they were stopped, so nothing runs twice unknowingly.
 - `/undo` takes back the last file change the model made in this ollama-web (if it made none, the last one
   another ollama-web made, which it says), after showing the diff; the model is told.
 - `/claude TASK` hands TASK to Claude Code in `~/code`: through `ai-sandbox claude` on a Pinterest laptop,
@@ -205,7 +207,7 @@ would fill the context past 95% (too full even to summarize), its longest ones a
 that paused early (the model was loaded with a bigger context than asked) goes on by itself.
 A step with no text and no tool call is asked again, up to twice in a row, and isn't kept, and so is an empty
 summary: qwen4 once ended a long task that way while the user was away, its thinking broken off into tool-call tags
-(1 step in ~2,800). While the model works, the Mac doesn't go to sleep by itself (`caffeinate -i`, until the task is
+(1 step in ~2,800). After a third one, or a summary that fails, it waits and goes on by itself, as after an error. While the model works, the Mac doesn't go to sleep by itself (`caffeinate -i`, until the task is
 done); the display may still turn off, and closing the lid still sleeps.
 
 Cutting re-reads the chat from the first cut on (qwen4 on the M4 Pro: 89k tokens in about 2.5 minutes; qwen3.8 27B:

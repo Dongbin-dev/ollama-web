@@ -138,7 +138,7 @@ by itself when it fills 85% of the context (about 111k tokens); `/resume` still 
 | The first answer is slow | The model is loading (about 20 s), or a resumed chat is being read. A dim `[reading... 5s]` line shows it's working |
 | A dim line says the chat is being read again | Ollama dropped its copy of the chat to free memory; it takes a few minutes, once |
 | `Ollama isn't running` or a model is missing | ollama-web opens the Ollama app by itself; `ollama pull qwen4:35b-a3b-nvfp4` gets the model |
-| An error in the middle of an answer | The chat goes on: press ↑ to send the message again, or say "continue" if tools already ran |
+| An error in the middle of an answer | It goes on by itself after a short wait (Ctrl-C stops it); after Ctrl-C, say "continue" |
 
 ## Tests
 

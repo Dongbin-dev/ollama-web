@@ -4,6 +4,7 @@ Models: fake (tools, thinking, vision) and other:7b (no tools/thinking/vision); 
 the system prompt takes none (so the tests don't depend on how long it is).
 Replies depend on the last user message:
   boom               HTTP 500                    midboom, drop, chunkdrop, reset   fails mid-answer
+  boomonce           HTTP 500 (as Ollama's crashed MLX runner) the first time in a chat, then as anything else
   tool               asks for run_command        websearch      fake_fetch (tests/fake_web.py), then a command
   tool-then-boom     a command, then a failure   bigtool        a command with ~7,000 characters of output
   md                 a Markdown reply            CODE...        a reply with two code blocks
@@ -99,6 +100,12 @@ class H(BaseHTTPRequestHandler):
             H.flaky = getattr(H, "flaky", 0) + 1
             if H.flaky % 2 == 0:
                 return self.send_json(500, {"error": "flaky failure"})
+        if last == "boomonce":  # once per chat (what came before it), so each test's chat gets one failure
+            H.boomed = getattr(H, "boomed", set())
+            before = json.dumps([m["content"] for m in msgs[1:-1]])
+            if before not in H.boomed:
+                H.boomed.add(before)
+                return self.send_json(500, {"error": "mlx: [metal::malloc] Resource limit (499000) exceeded"})
         if last == "boom":
             return self.send_json(500, {"error": "model runner has unexpectedly stopped"})
         if last in ("chunkdrop", "reset"):

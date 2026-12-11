@@ -985,11 +985,13 @@ def context_size_is_kept_for_later_chats():
 def paste_errors_keys():
     data = fresh_dir("paste")
     paste = "\r".join(f"Traceback line {i}: " + "x" * 60 for i in range(200))
-    _, out = session(data, [STARTUP, (f"{ESC}[200~{paste}\r{ESC}[201~why?\r", 2), ("boom\r", 1),
+    _, out = session(data, [STARTUP, (f"{ESC}[200~{paste}\r{ESC}[201~why?\r", 2), ("boomonce\r", 8),
                             ("typed\x03", 0.8), (f"one{ESC}\rtwo\r", 1), BYE], "--config", str(no_servers(data)))
     check("ECHO lines=201" in out, "a 200-line paste plus a question is one message")
-    check("[error: model runner has unexpectedly stopped]" in out and "ECHO lines=2 chars" in out,
-          "an error doesn't end the chat; Option+Enter adds a line")
+    check("[error: mlx: [metal::malloc] Resource limit (499000) exceeded]" in out
+          and "ECHO lines=1 chars=8" in out.split("[going on by itself in 5 s; Ctrl-C stops]")[1]
+          and "ECHO lines=2 chars" in out,
+          "an error doesn't end the chat (the message is sent again by itself); Option+Enter adds a line")
     check("Use Ctrl-D or /bye to exit." in out, "Ctrl-C clears the line")
     rule = "─" * 40
     check(rule in out.split("ECHO lines=201")[1].split(">>>")[0] and rule not in out.split(">>>")[0],
@@ -1192,17 +1194,19 @@ def damaged_images_are_refused_and_never_stick():
     data = fresh_dir("badimage")
     config = mcp_config(data)
     (data / "root" / "pic.png").write_bytes(png(8, 8))
-    _, out = session(data, [STARTUP, ("badimage\r", 4), ("continue\r", 2), BYE], "--config", str(config))
+    _, out = session(data, [STARTUP, ("badimage\r", 10), BYE], "--config", str(config))
     check("[removed 1 image Ollama couldn't read from the chat" in out, f"the image is removed: {out[-600:]}")
-    check(out.count("decode image") == 1 and "ECHO" in out.split("continue")[-1], "and the chat goes on")
+    check(out.count("decode image") == 1 and "ECHO" in out.split("going on by itself")[-1],
+          f"and the task goes on by itself: {out[-600:]}")
 
 
 @test
 def failed_retry_keeps_the_previous_answer():
     data = fresh_dir("retry")
-    _, out = session(data, [STARTUP, ("flaky\r", 1), ("/retry\r", 1.2), ("next\r", 1), BYE],
+    # Ctrl-C while it waits to try the retry again
+    _, out = session(data, [STARTUP, ("flaky\r", 1), ("/retry\r", 1.5), ("\x03", 1), ("next\r", 1), BYE],
                      "--config", str(no_servers(data)))
-    check("[error: flaky failure]" in out, "the retry failed")
+    check("[error: flaky failure]" in out and "[interrupted]" in out, "the retry failed")
     roles = [m[0] + ":" + m[1][:5] for m in OLLAMA.requests()[-1]["msgs"]]
     check(roles == ["user:flaky", "assistant:ECHO ", "user:next"], f"previous exchange kept after a failed retry: {roles}")
 
@@ -1288,7 +1292,9 @@ def a_failed_answer_counts_the_tool_results_it_kept():
     session(data, [STARTUP, ("hello\r", 1), BYE], "--config", config)
     path = next((data / "chats").glob("*.json"))
     before = json.loads(path.read_text())["tokens"]
-    session(data, [STARTUP, ("tool-then-boom\r", 2.5), ("y\r", 2.5), BYE], "--config", config, "--resume", path.stem)
+    # Ctrl-C while it waits to go on by itself
+    session(data, [STARTUP, ("tool-then-boom\r", 2.5), ("y\r", 2.5), ("\x03", 1), BYE], "--config", config,
+            "--resume", path.stem)
     saved = json.loads(path.read_text())
     check(saved["messages"][-1]["role"] == "tool", f"the turn is kept up to the tool result: {saved['messages'][-2:]}")
     check(saved["tokens"] > before, f"its size counts the kept tool results, so the context check isn't behind: "
@@ -1298,12 +1304,13 @@ def a_failed_answer_counts_the_tool_results_it_kept():
 @test
 def yes_pauses_after_web_content_and_partial_turns_are_kept():
     data = fresh_dir("web")
-    steps = [STARTUP, ("websearch\r", 3), ("y\r", 2.5), ("tool-then-boom\r", 2.5), ("y\r", 2.5), ("continue\r", 1.5), BYE]
+    steps = [STARTUP, ("websearch\r", 3), ("y\r", 2.5), ("tool-then-boom\r", 2.5), ("y\r", 8), BYE]
     _, out = session(data, steps, "--config", str(mcp_config(data, web=True)), "--yes")
     check("[--yes is paused in this chat" in out, "--yes asks again once web content is in the chat")
-    check('say "continue"' in out, "a failure after a tool ran keeps the turn")
-    request = [r for r in OLLAMA.requests() if r["msgs"][-1][1] == "continue"][-1]
-    check(any(m[0] == "tool" and "side-effect" in m[1] for m in request["msgs"]), "continue includes what the tool did")
+    check("[going on by itself in 5 s" in out and 'say "continue"' not in out,
+          "a failure after a tool ran keeps the turn, and it goes on by itself")
+    request = [r for r in OLLAMA.requests() if r["msgs"][-1][1].startswith("Continue the task")][-1]
+    check(any(m[0] == "tool" and "side-effect" in m[1] for m in request["msgs"]), "it goes on with what the tool did")
 
 
 def claude_records():
@@ -1462,9 +1469,12 @@ def a_failure_before_any_tool_ran_drops_the_turn():
     # The "say why first" stand-in for a change counted as a tool that ran: after a failure the turn was kept
     # and the user told to say "continue" for tools that had never run.
     data = fresh_dir("editboom")
-    _, out = session(data, [STARTUP, ("editboom\r", 3), BYE], "--config", str(mcp_config(data)), "--yes")
-    check("[error: runner crashed before the change]" in out and "Press ↑ to send it again" in out
+    # Ctrl-C while it waits to send it again
+    _, out = session(data, [STARTUP, ("editboom\r", 3), ("\x03", 1), BYE], "--config", str(mcp_config(data)), "--yes")
+    check("[error: runner crashed before the change]" in out and "[going on by itself in 5 s" in out
           and 'say "continue"' not in out and not (data / "root" / "made.txt").exists(), out[-500:])
+    saved = json.loads(next((data / "chats").glob("*.json")).read_text()) if list((data / "chats").glob("*.json")) else {}
+    check(not saved.get("messages"), f"the turn isn't kept: {saved.get('messages')}")
 
 
 @test
@@ -2253,9 +2263,90 @@ def empty_step_is_asked_again():
           f"the empty steps were asked again and not kept: {stats} {messages}")
     check(stats["printed"].count("came back empty; asking it again") == 3, f"each retry says so: {stats['printed']!r}")
     stats, messages = run_answer([None, None, None], hub)
-    check(stats["answer"] == "" and [m["content"] for m in messages if m["role"] == "assistant"] == [""],
-          f"after 2 retries the empty answer ends it (no 4th try): {stats} {messages}")
-    check("came back empty 3 times in a row" in stats["printed"], f"and says so: {stats['printed']!r}")
+    check(stats["answer"] == "" and stats.get("stuck") and not [m for m in messages if m["role"] == "assistant"],
+          f"after 2 retries the answer ends 'stuck' (no 4th try; after_answer goes on): {stats} {messages}")
+    check("came back empty 3 times in a row" in stats["printed"] and 'say "continue"' not in stats["printed"],
+          f"and says so: {stats['printed']!r}")
+
+
+@test
+def a_task_goes_on_by_itself_after_failures():
+    # 2026-12-11: Ollama's runner crashed ("Resource limit (499000) exceeded") after a 54-minute step at 02:00, and
+    # the task waited for "continue" until the user came back after 06:00; empty steps and failed summaries ended it
+    # the same way. Now nothing in the middle waits for anyone: it waits a moment and goes on by itself.
+    import contextlib, io, types
+    import ollama_web as o
+    real = o.RETRY_WAITS, o.check_context, o.start_ollama
+    o.RETRY_WAITS, o.start_ollama = (0.01, 0.02, 0.03), lambda: None
+    crash = o.OllamaError("mlx: [metal::malloc] Resource limit (499000) exceeded")
+
+    def run(script, contexts=()):
+        """script: what each request returns (stats), or raises: (exception, the Chat.go_on it leaves)."""
+        asked, contexts = [], list(contexts)
+        stub = types.SimpleNamespace(go_on=None, partial=False, continuing=False)
+        def ask(text, continuing=False):
+            asked.append(text)
+            step = script.pop(0)
+            if isinstance(step, tuple):
+                stub.go_on = step[1]
+                raise step[0]
+            return step
+        stub.ask = ask
+        o.check_context = lambda session, stats: contexts.pop(0) if contexts else (True, "room")
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            o.after_answer(stub, ask=lambda: stub.ask("TASK"))
+        waits = [float(w) for w in re.findall(r"going on by itself in ([0-9.]+) s", said.getvalue())]
+        return asked, waits, said.getvalue()
+    try:
+        asked, waits, said = run([(crash, o.CONTINUE), {"answer": "DONE"}])
+        check(asked == ["TASK", o.CONTINUE] and "[error: mlx: [metal::malloc] Resource limit" in said and waits == [0.01],
+              f"a crash after tools ran: it goes on from their results: {asked} {said!r}")
+        asked, waits, _ = run([(o.OllamaUnreachable("down"), None), (crash, None), {"answer": "DONE"}])
+        check(asked == ["TASK"] * 3 and waits == [0.01, 0.02], f"nothing kept: the same request again, waiting longer: {asked} {waits}")
+        asked, waits, _ = run([{"stuck": True}, {"answer": "DONE"}])
+        check(asked == ["TASK", o.CONTINUE] and waits == [0.01], f"empty steps again and again: it goes on: {asked}")
+        asked, waits, _ = run([{"stopped_for_context": True}, {"answer": "DONE"}], [(False, None), (False, None), (True, "compacted")])
+        check(asked == ["TASK", o.AUTO_CONTINUE] and waits == [0.01, 0.02], f"compacting failed: tried again: {asked} {waits}")
+        asked, _, _ = run([(crash, o.DONE_CHECK), {"answer": "ok"}])
+        check(asked == ["TASK", o.DONE_CHECK], f"the answer was done, its check failed: the check again: {asked}")
+        asked, waits, _ = run([(crash, None), {"stopped_for_context": True}, (crash, o.CONTINUE), {"answer": "DONE"}], [(True, "compacted")])
+        check(asked == ["TASK", "TASK", o.AUTO_CONTINUE, o.CONTINUE] and waits == [0.01, 0.01],
+              f"after a request that worked, the wait starts short again: {asked} {waits}")
+        for stop in (o.ModelMissing("model 'x' not found"), KeyboardInterrupt()):
+            try:
+                run([(stop, None)])
+                check(False, f"{stop!r} ends it")
+            except type(stop):
+                pass
+        # A one-shot run (stats, no ask) ends at a failure, as before.
+        stub = types.SimpleNamespace(ask=lambda text, continuing=False: (_ for _ in ()).throw(crash))
+        o.check_context = lambda session, stats: (True, "room")
+        with contextlib.redirect_stdout(io.StringIO()):
+            o.after_answer(stub, {"stuck": True})
+            try:
+                o.after_answer(stub, {"stopped_for_context": True})
+                check(False, "a one-shot run's failure goes on up")
+            except o.OllamaError:
+                pass
+    finally:
+        o.RETRY_WAITS, o.check_context, o.start_ollama = real
+
+
+@test
+def a_task_goes_on_by_itself_after_ollama_crashes_and_keeps_the_mac_awake():
+    data = fresh_dir("go-on")
+    awake = []
+    held = lambda pid: f"on behalf of Process ID {pid}" in subprocess.run(
+        ["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
+    _, out = session(data, [STARTUP, ("tool-then-boom\r", 3), (lambda pid: awake.append(held(pid)), 0), ("", 6), BYE],
+                     "--config", str(mcp_config(data)), "--dangerously-skip-permissions")
+    check("[error: runner crashed after the tool ran]" in out and "[going on by itself in 5 s; Ctrl-C stops]" in out
+          and 'say "continue"' not in out and "ECHO" in out.split("going on by itself")[-1],
+          f"after a crash it goes on by itself: {out[-800:]!r}")
+    request = [r for r in OLLAMA.requests() if r["msgs"][-1][1].startswith("Continue the task")][-1]
+    check(any(m[0] == "tool" and "side-effect" in m[1] for m in request["msgs"]), "from the tool results it kept")
+    if sys.platform == "darwin":
+        check(awake == [True], f"the Mac stays awake while it waits: {awake}")
 
 
 @test
