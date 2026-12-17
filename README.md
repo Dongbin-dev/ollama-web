@@ -107,11 +107,18 @@ isn't installed, startup says so and lists the installed ones.
   speak, and tap it again (or press Enter; `/voice` starts it too). What you said is sent at once, after what
   you had typed, and shows as `>>> ...`; ↑ brings it back to fix and send again, and Ctrl-C stops the answer.
   Ctrl-C while it listens cancels (`C-c C-c` in Emacs vterm). A terminal never hears a key let go, but a held key repeats, so the recording ends half a second after
-  the repeats stop. The answer to what you said is read aloud as it is written, a sentence at a time (macOS
-  `say`; for Chinese a native voice at 1.5 times its speed, Tingting, or a Premium or Enhanced one you downloaded in System Settings >
-  Accessibility > Spoken Content), without code blocks or link addresses; your next message, F5 or Ctrl-C
-  stops it. `/speak on` reads
-  every answer, `/speak off` none, `/speak voice` goes back to the default.
+  the repeats stop. The answer to what you said is read aloud as it is written, a sentence at a time, without
+  code blocks or link addresses; your next message, F5 or Ctrl-C stops it. `/speak on` reads every answer,
+  `/speak off` none, `/speak voice` goes back to the default. The voices are made on this Mac: English in
+  `af_heart` (Kokoro; also `af_maple`, or `hfc_female` of Piper), Chinese in `zf_021` (Kokoro's Chinese model;
+  also `zf_076`, `zf_077`, `zf_083`, `zf_088`), each a sentence at a time while the last one plays. `/speak NAME`
+  picks one (kept for later chats; `/speak` alone lists them), `/speak mac` goes back to macOS `say` (for Chinese
+  a native voice at 1.5 times its speed, Tingting, or a Premium or Enhanced one you downloaded in System
+  Settings > Accessibility > Spoken Content). They run in a helper with a Python 3.12 of its own
+  (`requirements-voice.txt`), set up once in `~/.ollama_web/voice/tts` (~2 GB, about 3 minutes: by
+  `./install.sh`, or the first `/speak NAME`); until then macOS reads aloud, and says how to set them up. The
+  helper ends after 10 minutes with nothing to say, freeing its memory: 1.5 GB for English, 2.6 GB with
+  Chinese too (2.0 GB with `af_maple`, as it and the Chinese voices share a model).
   It all stays on this Mac: a small app of ollama-web's own records the microphone (built once with `swiftc`
   from `mic.swift` into `~/.ollama_web/voice/`; the first time, macOS asks whether "ollama-web Mic" may use
   the microphone), and Whisper turns the recording into text in about a second, in the language you speak
@@ -256,8 +263,8 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
 
 - `./pack.sh` packs the project for another Mac (`~/Desktop/ollama-web.tgz`), and `./install.sh` sets up a
   new Mac: Homebrew, the Ollama app, Python 3.10+, the model, a browser for web pages (Playwright's
-  Chromium), the GitHub CLI, Graphviz for diagrams, voice (`voice.py setup`: the speech model and
-  the microphone app), the `ollama-web` alias, and `M-x ollama-web` in Emacs's `init.el`; it says where to get
+  Chromium), the GitHub CLI, Graphviz for diagrams, voice (`voice.py setup`: the speech model,
+  the microphone app and the voices for reading aloud), the `ollama-web` alias, and `M-x ollama-web` in Emacs's `init.el`; it says where to get
   Claude Code (for `/claude`) when neither `claude` nor `ai-sandbox` is there
   (`./install.sh --dry-run` shows what it would do; `./install.sh qwen3.5:9b` for a 16 GB laptop,
   and chats then start with that model). An older `init.el` line that passes `--context` would win over

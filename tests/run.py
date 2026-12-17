@@ -10,6 +10,7 @@ microphone) and the real Whisper with its smallest model, downloaded once (78 MB
 """
 
 import asyncio
+import contextlib
 import fcntl
 import io
 import json
@@ -162,10 +163,51 @@ case "$text" in
 esac
 """
 
+FAKE_AFPLAY = """#!/bin/sh
+# Records the sound it is asked to play (the fake voice helper writes the words into it). One with ECHO "takes"
+# 20 s to play, unless stopped.
+trap 'echo STOPPED >> {said}; exit 0' TERM
+echo "PLAY $(cat "$1")" >> {said}
+case "$(cat "$1")" in
+  *ECHO*) sleep 20 & wait ;;
+esac
+"""
+# The voice helper (tts_serve), as TTS runs it (its own Python): the "sound" it makes is "VOICE: TEXT". Text with
+# BOOM makes it end without an answer; ONCE makes it end after its answer, as an idle one does (exit 0).
+FAKE_TTS = """#!{python}
+import json, sys
+with open({log!r}, "a") as log:
+    log.write("START\\n")
+for line in sys.stdin:
+    r = json.loads(line)
+    with open({log!r}, "a") as log:
+        log.write(r["voice"] + ": " + r["text"] + "\\n")
+    if "BOOM" in r["text"]:
+        sys.exit(1)
+    made = any(c.isalnum() for c in r["text"])
+    if made:
+        open(r["out"], "w").write(r["voice"] + ": " + r["text"])
+    print(json.dumps({{"made": made}}), flush=True)
+    if "ONCE" in r["text"]:
+        sys.exit(0)
+"""
+
+
+def fake_tts(data):
+    """The voices of /speak set up in data (DATA_DIR) as the real setup leaves them, with the fake helper."""
+    import voice
+    folder = data / "voice" / "tts"
+    python = folder / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text(FAKE_TTS.format(python=PYTHON, log=str(TMP / "tts-requests.txt")))
+    python.chmod(0o755)
+    (folder / "ready").write_text(voice.TTS(folder).stamp + "\n")
+    return folder
+
 
 def fake_bin():
-    """Stand-ins for pbcopy, osascript, claude and say that write to files, so tests don't touch the clipboard,
-    the screen or the speakers, or start a real (billed) Claude Code session."""
+    """Stand-ins for pbcopy, osascript, claude, say and afplay that write to files, so tests don't touch the
+    clipboard, the screen or the speakers, or start a real (billed) Claude Code session."""
     bin_dir = TMP / "bin"
     if not bin_dir.exists():
         bin_dir.mkdir()
@@ -174,6 +216,7 @@ def fake_bin():
         (bin_dir / "claude").write_text(FAKE_CLAUDE.replace("@CALLS@", str(TMP / "claude-calls.txt"))
                                         .replace("@MESSAGES@", str(TMP / "claude-messages.txt")))
         (bin_dir / "say").write_text(FAKE_SAY.format(said=TMP / "said.txt"))
+        (bin_dir / "afplay").write_text(FAKE_AFPLAY.format(said=TMP / "said.txt"))
         for f in bin_dir.iterdir():
             f.chmod(0o755)
     # AI_SANDBOX_ACTIVE=1: run `claude` directly (the fake one), never the real ai-sandbox. Not INSIDE_EMACS, even
@@ -2937,6 +2980,9 @@ def voice_text_for_speaking_and_prompt():
     check(speaker._command(True) == ["say", "-r", "280", "-v", "Tingting"] and speaker._command(False) == ["say"],
           f"Chinese in its voice at 1.5 times its speed, the rest as it is: {speaker._command(True)}")
     check(voice.chinese_voice(voices.splitlines()[0]) is None, "no Chinese voice")
+    parts = voice.by_language("First one. Second one. 你好，世界。再见！Last, with 中文 words. And this")
+    check(parts == ["First one. Second one.", "你好，世界。再见！", "Last, with 中文 words. And this"],
+          f"a piece in two languages: split where the language changes, at a sentence end: {parts}")
     check(voice.meter(0.0) == "▯" * 10 and voice.meter(1.0) == "▮" * 10, "the loudness bar")
     typed = Document("fix the bug", cursor_position=7)
     heard = o.with_heard(typed, "login")
@@ -2971,6 +3017,113 @@ def answers_are_read_while_they_are_written():
     finally:
         os.environ["PATH"] = path
         speaker.stop()
+
+
+@test
+def answers_are_read_in_the_chosen_voices():
+    import voice
+    said, requests = TMP / "said.txt", TMP / "tts-requests.txt"
+    data = fresh_dir("tts-unit")
+    folder = fake_tts(data)
+    path = os.environ["PATH"]
+    os.environ["PATH"] = fake_bin()["PATH"]  # the fake say and afplay
+    heard = lambda: said.read_text() if said.exists() else ""
+    wait = lambda want: next((True for _ in range(60) if want in heard() or time.sleep(0.05)), False)
+    sounds = lambda: list(Path(tempfile.gettempdir()).glob("ollama-web-*.wav"))
+    before = set(sounds())
+    speaker = voice.Speaker(voice.TTS(folder), {"en": "af_maple", "zh": "zf_083"})
+    out = io.StringIO()
+    try:
+        for f in (said, requests):
+            f.unlink(missing_ok=True)
+        with contextlib.redirect_stdout(out):
+            speaker.begin()
+            speaker.feed("First sentence. 你好，世界。Second")
+            check(wait("PLAY af_maple: First sentence."), f"an English sentence in the English voice: {heard()!r}")
+            speaker.feed(" one.\n...\n")
+            speaker.end()
+            check(wait("PLAY af_maple: Second one."), f"then the rest, in turn: {heard()!r}")
+            check(heard().splitlines() == ["PLAY af_maple: First sentence.", "PLAY zf_083: 你好，世界。",
+                                           "PLAY af_maple: Second one."],
+                  f"Chinese in the Chinese voice, in order; a piece of only marks isn't said: {heard()!r}")
+            check(requests.read_text().count("START") == 1, "one helper for them all")
+            check(not wait("SAY") and "set up" not in out.getvalue(), f"macOS says nothing: {heard()!r}")
+            # Stopped while it plays: the rest is forgotten.
+            said.unlink()
+            speaker.begin()
+            speaker.feed("A long ECHO one.\nNot this.\n")
+            check(wait("PLAY af_maple: A long ECHO one."), f"playing: {heard()!r}")
+            check(speaker.stop() and wait("STOPPED"), f"stop ends it: {heard()!r}")
+            time.sleep(0.5)
+            check("Not this" not in heard(), f"nothing more after stop: {heard()!r}")
+            # The helper ends for being idle: the next piece starts it again.
+            said.unlink()
+            speaker.begin()
+            speaker.feed("Said ONCE.\nThen this.\n")
+            speaker.end()
+            check(wait("PLAY af_maple: Then this."), f"both said: {heard()!r}")
+            check(requests.read_text().count("START") == 2, f"a new helper after an idle one: {requests.read_text()}")
+            # The helper fails a piece: macOS reads the rest of that answer; the next answer is in the voice again.
+            said.unlink()
+            speaker.begin()
+            speaker.feed("It goes BOOM here.\nAnd after.\n")
+            speaker.end()
+            check(wait("And after."), f"the rest is read: {heard()!r}")
+            check("SAY" in heard() and "It goes BOOM here.\nAnd after." in heard() and "PLAY" not in heard(),
+                  f"by macOS, from the piece that failed: {heard()!r}")
+            check("couldn't read it in af_maple (the voice helper ended" in out.getvalue(), f"it says so: {out.getvalue()}")
+            said.unlink()
+            speaker.begin()
+            speaker.feed("Back again.\n")
+            speaker.end()
+            check(wait("PLAY af_maple: Back again."), f"the next answer: the voice again: {heard()!r}")
+            time.sleep(0.3)
+            check(set(sounds()) == before, f"no sound file is left behind: {set(sounds()) - before}")
+        # Not set up (or set up for other packages or files): macOS reads aloud, and says once how to set them up.
+        (folder / "ready").write_text("an older setup\n")
+        speaker, out = voice.Speaker(voice.TTS(folder), {"en": "af_heart", "zh": voice.MAC}), io.StringIO()
+        said.unlink()
+        with contextlib.redirect_stdout(out):
+            for text in ("One.\n", "Two.\n"):
+                speaker.begin()
+                speaker.feed(text)
+                speaker.end()
+                check(wait(text), f"read by macOS: {heard()!r}")
+        check(out.getvalue().count("af_heart isn't set up yet, so macOS reads aloud: /speak af_heart sets it up")
+              == 1 and "PLAY" not in heard(), f"said once: {out.getvalue()!r} {heard()!r}")
+        check(voice.Speaker(None, {"en": "zf_021", "zh": "nope"}).voices == voice.DEFAULT_VOICES,
+              "a saved voice of the wrong language, or unknown, isn't used")
+    finally:
+        os.environ["PATH"] = path
+        speaker.stop()
+        speaker.tts.close()
+
+
+@test
+def speak_chooses_the_voice_and_keeps_it():
+    said = TMP / "said.txt"
+    data = fresh_dir("speak-voices")
+    fake_tts(data)
+    said.unlink(missing_ok=True)
+    _, out = session(data, [STARTUP, ("/speak\r", 0.5), ("/speak zf_088\r", 0.5), ("/speak hfc_female\r", 0.5),
+                            ("/speak on\r", 0.5), ("md\r", 4), ("/speak nobody\r", 0.5), BYE],
+                     "--config", str(no_servers(data)))
+    check(re.search(r"English in af_heart and Chinese in zf_021; .*/speak NAME the voice: af_heart, af_maple, "
+                    r"hfc_female \(English\), zf_021, zf_076, zf_077, zf_083, zf_088 \(Chinese\), or mac", out, re.S),
+          f"/speak says the voices, and which there are: {out[-2500:]}")
+    check("English in hfc_female and Chinese in zf_088" in out, f"each sets its language's: {out[-2500:]}")
+    text = said.read_text() if said.exists() else ""
+    check("PLAY hfc_female: Here is the plan with code:" in text and "SAY" not in text,
+          f"the answer is read in the voice: {text}")
+    check("usage: /speak [on|voice|off|VOICE]" in out, "a name it doesn't know")
+    check(json.loads((data / "settings.json").read_text())["speak_voices"] == {"en": "hfc_female", "zh": "zf_088"},
+          "kept for later chats")
+    _, out = session(data, [STARTUP, ("/speak\r", 0.5), ("/speak mac\r", 0.5), BYE], "--config", str(no_servers(data)))
+    check("English in hfc_female and Chinese in zf_088" in out, f"the next chat has them: {out[-1500:]}")
+    check("English in macOS's voice and Chinese in macOS's voice" in out, f"mac: both macOS's: {out[-1500:]}")
+    helper = str(data / "voice" / "tts" / "venv" / "bin" / "python")
+    check(subprocess.run(["pgrep", "-f", helper], capture_output=True).returncode != 0,
+          "the voice helper ends with the chat")
 
 
 @test

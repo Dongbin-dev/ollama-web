@@ -103,7 +103,8 @@ gh auth status >/dev/null 2>&1 || echo "To let it read GitHub pull requests, sig
 if command -v ai-sandbox >/dev/null || command -v claude >/dev/null; then echo "Claude Code: already installed"
 else echo "For /claude (optional), install Claude Code and sign in once: https://claude.com/claude-code"; fi
 # Voice input (F5): the speech model (874 MB) and the small app that records the microphone, ready before the
-# first F5. The app is built with Apple's command line tools, which Homebrew installs.
+# first F5; and the voices that read answers aloud (~2 GB: a Python 3.12 of their own, Kokoro, Piper). The app is
+# built with Apple's command line tools, which Homebrew installs.
 # (/usr/bin/swiftc is there either way: a stub that asks for them.)
 if xcode-select -p >/dev/null 2>&1; then
   run "$dir/.venv/bin/python" "$dir/voice.py" setup ||

@@ -6,15 +6,18 @@
 - Speech to text: Whisper large-v3-turbo (8-bit, 874 MB, downloaded once) through whisper.cpp (pywhispercpp), in
   a process of its own, so its memory is freed when it's done and a crash can't end the chat. A sentence takes
   about a second. It hears the language you speak (English, Chinese, ...).
-- Answers aloud: macOS `say`, sentence by sentence while the answer is written, without code blocks and
-  link addresses.
+- Answers aloud: sentence by sentence while the answer is written, without code blocks and link addresses, in a
+  Kokoro or Piper voice (/speak NAME; made on this Mac by a helper with a Python 3.12 of its own, set up once in
+  ~/.ollama_web/voice/tts, ~2 GB), or macOS `say`'s ("mac", and until the voices are set up).
 
 For tests: OLLAMA_WEB_MIC_FILE makes the app read that audio file instead of the microphone, and
 OLLAMA_WEB_WHISPER_MODEL names the Whisper model file to use (e.g. the 78 MB tiny one).
 
     python voice.py transcribe MODEL RAW OUT   # what Voice.listen runs: 16 kHz 16-bit PCM in RAW, JSON to OUT
+    python voice.py tts-serve FILES            # what TTS runs (its own Python): speech in /speak's voices
 """
 
+import fcntl
 import hashlib
 import json
 import math
@@ -25,6 +28,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -53,6 +57,49 @@ START_TIMEOUT = 15  # seconds for the app to start recording (macOS's question a
 DIM, RESET = "\033[38;5;245m", "\033[0m"  # grey: Emacs vterm has no faint style
 DENIED = ('macOS hasn\'t let "ollama-web Mic" use the microphone: turn it on in System Settings > Privacy & '
           'Security > Microphone, then try again')
+# The voices /speak can choose besides macOS's own ("mac"): the user's picks from samples of all of Kokoro's and
+# some of Piper's (2026-12-11). Name: (language, its file in the helper's files). A Kokoro voice is used with the
+# model in its folder; Kokoro's names say the voice: a/b American/British English, z Mandarin, f/m woman/man.
+VOICES = {"af_heart": ("en", "Kokoro-82M/voices/af_heart.pt"),
+          "af_maple": ("en", "Kokoro-82M-v1.1-zh/voices/af_maple.pt"),
+          "hfc_female": ("en", "piper/en_US-hfc_female-medium.onnx"),
+          **{name: ("zh", f"Kokoro-82M-v1.1-zh/voices/{name}.pt")
+             for name in ("zf_021", "zf_076", "zf_077", "zf_083", "zf_088")}}
+MAC = "mac"
+DEFAULT_VOICES = {"en": "af_heart", "zh": "zf_021"}
+# Their files, pinned: where in the helper's files, (Hugging Face repository, revision, path there, bytes, SHA-256).
+KOKORO = ("hexgrad/Kokoro-82M", "f3ff3571791e39611d31c381e3a41a3af07b4987")
+KOKORO_ZH = ("hexgrad/Kokoro-82M-v1.1-zh", "01e7505bd6a7a2ac4975463114c3a7650a9f7218")
+PIPER = ("rhasspy/piper-voices", "787e2bde51f316fdd6727dbe37b765f37c766413")
+PIPER_HFC = "en/en_US/hfc_female/medium/en_US-hfc_female-medium.onnx"
+TTS_FILES = {
+    "Kokoro-82M/config.json":
+        (*KOKORO, "config.json", 2351, "5abb01e2403b072bf03d04fde160443e209d7a0dad49a423be15196b9b43c17f"),
+    "Kokoro-82M/kokoro-v1_0.pth":
+        (*KOKORO, "kokoro-v1_0.pth", 327212226, "496dba118d1a58f5f3db2efc88dbdc216e0483fc89fe6e47ee1f2c53f18ad1e4"),
+    "Kokoro-82M/voices/af_heart.pt":
+        (*KOKORO, "voices/af_heart.pt", 523425, "0ab5709b8ffab19bfd849cd11d98f75b60af7733253ad0d67b12382a102cb4ff"),
+    "Kokoro-82M-v1.1-zh/config.json":
+        (*KOKORO_ZH, "config.json", 3228, "bc333efa5ce4ceff433c8c8e5d027a1eca0166001e4e4a62bea2d26ff7a46890"),
+    "Kokoro-82M-v1.1-zh/kokoro-v1_1-zh.pth":
+        (*KOKORO_ZH, "kokoro-v1_1-zh.pth", 327247856,
+         "b1d8410fa44dfb5c15471fd6c4225ea6b4e9ac7fa03c98e8bea47a9928476e2b"),
+    **{f"Kokoro-82M-v1.1-zh/voices/{name}.pt": (*KOKORO_ZH, f"voices/{name}.pt", size, sha256) for name, size, sha256 in (
+        ("af_maple", 523425, "f1211a6b94795d843cb7957568ccf2208e6ce76d2fbb36c7279b24e1be9b862f"),
+        ("zf_021", 523331, "165d873e726d09cefa4340024a539811a6bb7c971f83bf2aae0ef4f95e97c292"),
+        ("zf_076", 523331, "f2d4ca998662851856819fffdfeb51ca0e4450979b4385564538ae16f60fc7d6"),
+        ("zf_077", 523331, "11913b6362ebfcfc1ef4abc5225a4910dbe1514dbaf6c590c17565c673692936"),
+        ("zf_083", 523331, "a6704e1d8a635413db4b8930b850f00a32a9634ec04c365b818f08f4af9d81a2"),
+        ("zf_088", 523331, "beb8f5ccf5d8b3ac81054607f70ff0e7427ba33f4e46a15a83fa212daa23f75b"))},
+    "piper/en_US-hfc_female-medium.onnx":
+        (*PIPER, PIPER_HFC, 63221984, "5b3d6e36a33a1eb0e50b54900c229127e3059400885eb5e8f128ff04b31cd73c"),
+    "piper/en_US-hfc_female-medium.onnx.json":
+        (*PIPER, PIPER_HFC + ".json", 6385, "8c7ed7408e7a37602ad6aff4785f44ecb69616b0153ec6a23e920713eba51fac"),
+}
+TTS_REQUIREMENTS = HERE / "requirements-voice.txt"  # the helper's packages, every one pinned
+TTS_PYTHON = "3.12.16"  # Kokoro and misaki (its text to sounds) need < 3.13; the samples were made with this
+TTS_IDLE = 600  # seconds with nothing to say after which the helper ends, freeing its memory (1.5-2.6 GB)
+TTS_TIMEOUT = 120  # seconds for a piece: the first loads Python, PyTorch and the model (~10 s)
 
 
 class VoiceError(Exception):
@@ -61,6 +108,28 @@ class VoiceError(Exception):
 
 def note(text):
     print(f"{DIM}[{text}]{RESET}", flush=True)
+
+
+def fetch(url, path, size, sha256, what):
+    """Download url to path (with its progress), checked against its size and SHA-256. Raises VoiceError."""
+    part = path.with_name(path.name + ".part")
+    digest, done = hashlib.sha256(), 0
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "ollama-web"})
+        with urllib.request.urlopen(request, timeout=60) as response, open(part, "wb") as f:
+            while chunk := response.read(1 << 20):
+                f.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                print(f"\r{DIM}  {done / size:.0%} of {size / 1e6:.0f} MB{RESET}\033[K", end="", flush=True)
+        if done != size or digest.hexdigest() != sha256:
+            raise VoiceError(f"the {what} download was damaged ({done:,} bytes); try again")
+        part.rename(path)
+    except OSError as e:
+        raise VoiceError(f"couldn't download the {what}: {e}") from None
+    finally:
+        print("\r\033[K", end="")
+        part.unlink(missing_ok=True)
 
 
 def source_hash():
@@ -84,26 +153,8 @@ class Voice:
         if path.is_file() and path.stat().st_size == MODEL_SIZE:
             return path
         self._private()
-        part = path.with_name(path.name + ".part")
         note(f"downloading the speech model once: {MODEL_SIZE / 1e6:.0f} MB, from Hugging Face; Ctrl-C stops")
-        digest, done = hashlib.sha256(), 0
-        try:
-            request = urllib.request.Request(MODEL_URL, headers={"User-Agent": "ollama-web"})
-            with urllib.request.urlopen(request, timeout=60) as response, open(part, "wb") as f:
-                while chunk := response.read(1 << 20):
-                    f.write(chunk)
-                    digest.update(chunk)
-                    done += len(chunk)
-                    print(f"\r{DIM}  {done / MODEL_SIZE:.0%} of {MODEL_SIZE / 1e6:.0f} MB{RESET}\033[K", end="",
-                          flush=True)
-            if done != MODEL_SIZE or digest.hexdigest() != MODEL_SHA256:
-                raise VoiceError(f"the speech model download was damaged ({done:,} bytes); try again")
-            part.rename(path)
-        except OSError as e:
-            raise VoiceError(f"couldn't download the speech model: {e}") from None
-        finally:
-            print("\r\033[K", end="")
-            part.unlink(missing_ok=True)
+        fetch(MODEL_URL, path, MODEL_SIZE, MODEL_SHA256, "speech model")
         return path
 
     def ensure_app(self):
@@ -434,24 +485,272 @@ def is_chinese(text):
     return cjk > 0 and cjk >= 0.3 * sum(c.isalpha() for c in text)
 
 
+def by_language(piece):
+    """A piece split where it goes from English to Chinese or back, at the end of a sentence: each part is then
+    said in its language's voice (an English one can't say Chinese)."""
+    ends = [0] + [m.end() for m in SENTENCE_END.finditer(piece)] + [len(piece)]
+    parts = []
+    for sentence in (piece[a:b].strip() for a, b in zip(ends, ends[1:])):
+        if not sentence:
+            continue
+        if parts and is_chinese(parts[-1]) == is_chinese(sentence):
+            parts[-1] += ("" if is_chinese(sentence) else " ") + sentence
+        else:
+            parts.append(sentence)
+    return parts
+
+
+class TTS:
+    """The helper that makes speech in /speak's voices (tts_serve), and its setup in folder (~/.ollama_web/voice/tts,
+    ~2 GB): a Python 3.12 with the packages of requirements-voice.txt, put there by uv (from ollama-web's own
+    environment), and the voices' files. It runs while answers are read aloud, in a session of its own (Ctrl-C at the
+    prompt is ollama-web's), and ends when it has had nothing to say for TTS_IDLE seconds, or when ollama-web does."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.python = folder / "venv" / "bin" / "python"
+        self.files = folder / "files"
+        self.stamp = hashlib.sha256((TTS_REQUIREMENTS.read_text() + TTS_PYTHON + json.dumps(TTS_FILES, sort_keys=True))
+                                    .encode()).hexdigest()[:16]  # what a setup puts there: another means set up again
+        self._proc = None
+        self._lock = threading.Lock()  # one piece at a time
+
+    def ready(self):
+        """Whether it's set up: the setup got to its end, for these packages and files."""
+        try:
+            return (self.folder / "ready").read_text().strip() == self.stamp
+        except OSError:
+            return False
+
+    def setup(self):
+        """Set it all up, with its progress (a few minutes, the first time); what's there already is kept. Ctrl-C
+        stops; a setup run again goes on from there. Raises VoiceError."""
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(self.folder / "setup.lock", "w") as lock:  # one setup at a time: another chat may start one too
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not self.ready():  # the other chat's setup may have just done it
+                self._setup()
+
+    def _setup(self):
+        note("setting up the voices once: ~2 GB, from PyPI, GitHub and Hugging Face; Ctrl-C stops")
+        uv = shutil.which("uv", path=str(Path(sys.executable).parent))
+        if not uv:  # ollama-web installed before the voices came: uv comes in as requirements.txt says
+            pin = next((l.strip() for l in (HERE / "requirements.txt").read_text().splitlines()
+                        if l.startswith("uv==")), "uv")
+            self._run([sys.executable, "-m", "pip", "install", "-q", pin], "installing uv")
+            uv = shutil.which("uv", path=str(Path(sys.executable).parent))
+            if not uv:
+                raise VoiceError(f"setting up the voices needs uv, which pip didn't put next to {sys.executable}")
+        cache = self.folder / "cache"
+        env = {**os.environ, "UV_PYTHON_INSTALL_DIR": str(self.folder / "python"), "UV_CACHE_DIR": str(cache),
+               "UV_PYTHON_PREFERENCE": "only-managed", "UV_NO_CONFIG": "1"}
+        note(f"  Python {TTS_PYTHON}")
+        self._run([uv, "python", "install", "-q", TTS_PYTHON], "installing Python", env)
+        self._run([uv, "venv", "-q", "--allow-existing", "--python", TTS_PYTHON, str(self.folder / "venv")],
+                  "making its environment", env)
+        note("  its packages (Kokoro, Piper, PyTorch: ~1.2 GB)")
+        self._run([uv, "pip", "sync", "-q", "--python", str(self.python), str(TTS_REQUIREMENTS)],
+                  "installing its packages", env)
+        shutil.rmtree(cache, ignore_errors=True)  # the downloads uv kept (~1 GB): installed now
+        for name, (repo, revision, path, size, sha256) in TTS_FILES.items():
+            target = self.files / name
+            if target.is_file() and target.stat().st_size == size and file_sha256(target) == sha256:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if size > 10_000_000:
+                note(f"  {name.split('/')[-1]}")
+            fetch(f"https://huggingface.co/{repo}/resolve/{revision}/{path}", target, size, sha256, name)
+        note("  trying each voice")
+        try:
+            for name, (lang, _) in VOICES.items():
+                with tempfile.TemporaryDirectory() as tmp:
+                    if not self.make(name, "好了。" if lang == "zh" else "Ready.", Path(tmp) / "try.wav"):
+                        raise VoiceError(f"setting up the voices failed: {name} said nothing")
+        finally:
+            self.close()
+        (self.folder / "ready").write_text(self.stamp + "\n")
+
+    def _run(self, cmd, what, env=None):
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if res.returncode:
+            last = (res.stderr or res.stdout).strip().splitlines()[-3:]
+            raise VoiceError(f"setting up the voices failed {what}: {' '.join(last) or res.returncode}")
+
+    def make(self, voice, text, out):
+        """Make text, said in voice, into the WAV file out. Returns whether there was anything to say (only marks is
+        nothing). Raises VoiceError if the helper fails; the next piece starts it again."""
+        with self._lock:
+            for attempt in (1, 2):  # again once: it may have just ended for being idle
+                proc = self._proc
+                if not proc or proc.poll() is not None:
+                    proc = self._proc = self._start()
+                try:
+                    proc.stdin.write(json.dumps({"voice": voice, "text": text, "out": str(out)}) + "\n")
+                    proc.stdin.flush()
+                    late = not select.select([proc.stdout], [], [], TTS_TIMEOUT)[0]
+                    line = "" if late else proc.stdout.readline()
+                except (OSError, ValueError):  # it had ended
+                    late, line = False, ""
+                if line:
+                    break
+                self._stop(proc)
+                if attempt == 2 or proc.returncode != 0:  # 0: it ended for being idle
+                    raise VoiceError(f"the voice helper {'took too long' if late else 'ended'}{self._last_log()}")
+        try:
+            reply = json.loads(line)
+        except ValueError:
+            raise VoiceError(f"the voice helper answered {line[:100]!r}") from None
+        if "error" in reply:
+            raise VoiceError(reply["error"])
+        return reply["made"]
+
+    def _start(self):
+        log = open(self.folder / "tts.log", "w")  # what it says, for when it fails
+        try:
+            return subprocess.Popen([str(self.python), "-I", str(HERE / "voice.py"), "tts-serve", str(self.files)],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
+                                    cwd=self.folder, start_new_session=True,
+                                    env={**os.environ, "HF_HUB_OFFLINE": "1", "HF_HOME": str(self.folder / "hf")})
+        except OSError as e:
+            raise VoiceError(f"couldn't start the voice helper: {e}") from None
+        finally:
+            log.close()
+
+    def _last_log(self):
+        try:
+            lines = [l for l in (self.folder / "tts.log").read_text(errors="replace").splitlines() if l.strip()]
+        except OSError:
+            return ""
+        return f": {lines[-1][-300:]}" if lines else ""
+
+    @staticmethod
+    def _stop(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+    def close(self):
+        """End the helper now (it frees its memory)."""
+        with self._lock:
+            proc, self._proc = self._proc, None
+            if proc:
+                proc.stdin.close()  # its end of input: it ends by itself
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._stop(proc)
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def zh_speed(len_ps):
+    """Kokoro's Chinese speed for a piece of len_ps sounds, as its maker's samples (make_zh.py, the samples the voices
+    were chosen by): a long one is said slower, as the model rushes those otherwise."""
+    speed = 1 if len_ps <= 83 else 0.8 if len_ps >= 183 else 1 - (len_ps - 83) / 500
+    return speed * 1.1
+
+
+def tts_serve(files):
+    """The helper, run by TTS in its own Python: a request a line in (JSON: voice, text, out), a line out for each
+    ({"made": whether there was anything to say} or {"error": why}). The models are loaded the first time a voice
+    needs them. It ends at the end of its input, or after TTS_IDLE seconds without a request."""
+    files = Path(files)
+    replies = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)  # what the libraries print goes to the log, not into the replies
+    import wave
+    import numpy as np
+    import soundfile as sf
+    from kokoro import KModel, KPipeline
+    from piper_tts import PiperVoice
+
+    models, pipelines, pipers = {}, {}, {}
+
+    def kokoro(name, text, out):
+        folder = VOICES[name][1].split("/")[0]
+        repo = next(r for r, _ in (KOKORO, KOKORO_ZH) if r.endswith("/" + folder))
+        code = "z" if VOICES[name][0] == "zh" else name[0]
+        if (folder, code) not in pipelines:
+            if folder not in models:
+                base = files / folder
+                models[folder] = KModel(repo_id=repo, config=str(base / "config.json"),
+                                        model=str(next(base.glob("*.pth")))).eval()
+            english = None
+            if code == "z":  # English words in Chinese: their sounds as the English pipeline has them
+                g2p = KPipeline(lang_code="a", repo_id=repo, model=False)
+                english = lambda words: next((r.phonemes for r in g2p(words)), "")
+            pipelines[folder, code] = KPipeline(lang_code=code, repo_id=repo, model=models[folder],
+                                                en_callable=english)
+        audio = [r.audio.numpy() for r in pipelines[folder, code](
+            text, voice=str(files / VOICES[name][1]), speed=zh_speed if code == "z" else 1) if r.audio is not None]
+        if audio:
+            sf.write(out, np.concatenate(audio), 24000)
+        return bool(audio)
+
+    def piper(name, text, out):
+        if name not in pipers:
+            pipers[name] = PiperVoice.load(str(files / VOICES[name][1]))
+        with wave.open(out, "wb") as w:
+            pipers[name].synthesize_wav(text, w)  # as the samples were made
+            return w.getnframes() > 0
+
+    while select.select([sys.stdin], [], [], TTS_IDLE)[0]:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        try:
+            request = json.loads(line)
+            name = request["voice"]
+            make = piper if VOICES[name][1].startswith("piper/") else kokoro
+            reply = {"made": make(name, request["text"], request["out"])}
+        except Exception as e:  # this piece; the next may work
+            reply = {"error": f"{type(e).__name__}: {e}"}
+        replies.write(json.dumps(reply) + "\n")
+        replies.flush()
+
+
 class Speaker:
-    """Reads answers aloud with `say` while they are written: begin() before an answer, feed() what streams in,
-    end() after it; stop() ends it any time. Pieces wait in a queue (the model writes faster than anyone speaks)
-    and a thread reads them in turn, those in the same voice (a Chinese one for Chinese) with one `say`.
+    """Reads answers aloud while they are written: begin() before an answer, feed() what streams in, end() after it;
+    stop() ends it any time. Pieces wait in a queue (the model writes faster than anyone speaks) and a thread reads
+    them in turn: in a voice of /speak's (voices, English and Chinese), a piece at a time, made by the helper (tts)
+    and played while the next is made; in macOS's ("mac"), those in the same voice with one `say`. A voice that
+    isn't set up, or a piece the helper fails, is read by macOS instead.
     mode: which answers, "voice" (those to what was said, the default), "on" (every one) or "off"."""
 
-    def __init__(self):
+    def __init__(self, tts=None, voices=None):
         self.mode = "voice"
+        self.tts = tts
+        self.voices = {**DEFAULT_VOICES, **{lang: name for lang, name in (voices or {}).items()
+                                            if name == MAC or VOICES.get(name, ("",))[0] == lang}}
         self._text = None  # the SpeechText of the answer being written, between begin() and end()
         self._queue = []
-        self._proc = None
+        self._proc = None  # what's saying a piece: say, or afplay with its sound file
+        self._sound = None
+        self._answer = 0  # counts begin()s and stop()s: a piece made for an earlier one isn't played
+        self._mac_for = None  # the answer that macOS reads the rest of, after the helper failed
+        self._making = False
         self._wake = threading.Condition()
         self._worker = None
         self._voices = None
+        self._noted = False
+
+    def unready(self):
+        """The chosen voices that aren't set up."""
+        return [] if self.tts and self.tts.ready() else sorted({n for n in self.voices.values() if n != MAC})
 
     def begin(self):
         """Read the answer that is about to be written (what was being read stops)."""
         self.stop()
+        if not self._noted and self.unready():
+            self._noted = True
+            names = " and ".join(self.unready())
+            note(f"{names} {'is' if ' ' not in names else 'are'}n't set up yet, so macOS reads aloud: "
+                 f"/speak {self.unready()[0]} sets {'it' if ' ' not in names else 'them'} up (~2 GB, once)")
         self._text = SpeechText()
 
     def feed(self, text):
@@ -469,8 +768,9 @@ class Speaker:
     def stop(self):
         """Stop reading aloud, and forget what was waiting. Returns whether anything was being read."""
         with self._wake:
+            self._answer += 1
             proc, self._proc = self._proc, None
-            busy = bool(self._queue) or bool(proc and proc.poll() is None)
+            busy = bool(self._queue) or self._making or bool(proc and proc.poll() is None)
             self._queue, self._text = [], None
         if proc and proc.poll() is None:
             proc.terminate()
@@ -481,6 +781,7 @@ class Speaker:
         return busy
 
     def _add(self, pieces):
+        pieces = [part for piece in pieces for part in by_language(piece)]
         if not pieces:
             return
         with self._wake:
@@ -492,28 +793,92 @@ class Speaker:
 
     def _read(self):
         while True:
-            with self._wake:
-                while not self._queue:
-                    self._wake.wait()
-                chinese = is_chinese(self._queue[0])
+            try:
+                self._read_one()
+            except Exception as e:  # this piece; reading aloud goes on
+                self._making = False
+                note(f"couldn't read it aloud: {e}")
+
+    def _read_one(self):
+        """Say the next piece (or the next pieces, with say), once there is one."""
+        with self._wake:
+            while not self._queue:
+                self._wake.wait()
+            answer = self._answer
+            chinese = is_chinese(self._queue[0])
+            name = self.voices["zh" if chinese else "en"]
+            if name != MAC and self._mac_for != answer and not self.unready():
+                piece, self._queue = self._queue[0], self._queue[1:]
+                self._making = True
+            else:
+                name = MAC
                 n = next((i for i, p in enumerate(self._queue) if is_chinese(p) != chinese), len(self._queue))
                 pieces, self._queue = self._queue[:n], self._queue[n:]
-                try:
-                    # Its own session: Ctrl-C at the prompt reaches ollama-web, which stops it and says so.
-                    self._proc = proc = subprocess.Popen(self._command(chinese), stdin=subprocess.PIPE,
-                                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                         start_new_session=True)
-                except OSError as e:
-                    note(f"couldn't read it aloud: {e} (`say` is macOS only)")
-                    self._queue = []
-                    continue
-            try:
-                proc.communicate("\n".join(pieces).encode("utf-8"))  # until it has said them
-            except (OSError, ValueError):
-                pass
+        if name == MAC:
+            self._say(pieces, chinese, answer)
+        else:
+            self._made(name, piece, answer)
+
+    def _made(self, name, piece, answer):
+        """Make piece in voice name (while the last one plays), then play it once that one has ended."""
+        fd, sound = tempfile.mkstemp(prefix="ollama-web-", suffix=".wav")
+        os.close(fd)  # the helper writes it
+        sound = Path(sound)
+        try:
+            made = self.tts.make(name, piece, sound)
+        except VoiceError as e:
+            made = None
             with self._wake:
-                if self._proc is proc:
-                    self._proc = None
+                current = self._answer == answer
+                if current:  # the rest of this answer: macOS's (the next tries the voice again)
+                    self._mac_for = answer
+                    self._queue.insert(0, piece)
+            if current:
+                note(f"couldn't read it in {name} ({e}); macOS reads the rest of this answer")
+        finally:
+            self._making = False
+        if not made:
+            sound.unlink(missing_ok=True)
+            return
+        self._wait()
+        self._play(["afplay", str(sound)], None, answer, sound)
+
+    def _say(self, pieces, chinese, answer):
+        self._wait()
+        self._play(self._command(chinese), "\n".join(pieces), answer)
+
+    def _wait(self):
+        """Until what is saying the last piece has ended."""
+        proc = self._proc
+        if proc:
+            proc.wait()
+
+    def _play(self, cmd, text, answer, sound=None):
+        """Say a piece (text to cmd's input, or cmd plays sound); say waits until it has said it, afplay doesn't."""
+        with self._wake:
+            if self._answer != answer:  # stopped meanwhile
+                if sound:
+                    sound.unlink(missing_ok=True)
+                return
+            try:
+                # Its own session: Ctrl-C at the prompt reaches ollama-web, which stops it and says so.
+                self._proc = proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                     stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as e:
+                note(f"couldn't read it aloud: {e} (`{cmd[0]}` is macOS only)")
+                self._queue = []
+                return
+        if sound:  # it reads it as it plays: deleted once it has ended
+            threading.Thread(target=lambda: (proc.wait(), sound.unlink(missing_ok=True)), daemon=True).start()
+            proc.stdin.close()
+            return
+        try:
+            proc.communicate(text.encode("utf-8"))  # until it has said them
+        except (OSError, ValueError):
+            pass
+        with self._wake:
+            if self._proc is proc:
+                self._proc = None
 
     def _command(self, chinese):
         if not chinese:
@@ -530,15 +895,25 @@ class Speaker:
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "transcribe":
         transcribe_main(*sys.argv[2:])
-    elif len(sys.argv) in (2, 3) and sys.argv[1] == "setup":  # install.sh: ready before the first F5
+    elif len(sys.argv) == 3 and sys.argv[1] == "tts-serve":
+        tts_serve(sys.argv[2])
+    elif len(sys.argv) in (2, 3) and sys.argv[1] == "setup":  # install.sh: ready before the first F5 and answer
         data = Path("~/.ollama_web").expanduser()
         data.mkdir(mode=0o700, exist_ok=True)  # owner-only, as ollama-web makes it
+        folder = Path(sys.argv[2]) if len(sys.argv) == 3 else data / "voice"
         try:
-            voice = Voice(Path(sys.argv[2]) if len(sys.argv) == 3 else data / "voice")
+            voice = Voice(folder)
             voice.model()
             voice.ensure_app()
         except VoiceError as e:
             sys.exit(f"Voice: {e}")
         print("Voice: ready (hold F5 in the chat while you speak)")
+        tts = TTS(folder / "tts")
+        try:
+            if not tts.ready():
+                tts.setup()
+        except VoiceError as e:
+            sys.exit(f"Voices for reading aloud: {e}")
+        print(f"Voices for reading aloud: ready (/speak NAME picks one: {', '.join(VOICES)} or {MAC})")
     else:
         sys.exit(__doc__)

@@ -78,8 +78,13 @@ To get a new version after a change, quit with `/bye` and open it again. The fir
   code blocks or link addresses. Your next message, F5, or Ctrl-C stops it.
 - `/speak on` reads every answer aloud, `/speak off` none, and `/speak voice` only answers to spoken questions
   (the default).
-- English and Chinese both work; Chinese answers are read in a Chinese voice (Tingting) at 1.5 times its
-  speed. Everything stays on this Mac, and the recording is deleted once it's text.
+- English and Chinese both work. Answers are read in a voice made on this Mac: English in `af_heart`, Chinese
+  in `zf_021`. `/speak NAME` picks another (`/speak` alone lists them; kept for later chats): `af_maple` or
+  `hfc_female` for English, `zf_076`, `zf_077`, `zf_083` or `zf_088` for Chinese, or `mac` for macOS's own
+  voices (Chinese in Tingting at 1.5 times its speed).
+- The voices are set up once (~2 GB, about 3 minutes): `./install.sh` does it, or the first `/speak NAME`.
+  Until then macOS reads aloud.
+- Everything stays on this Mac, and the recording is deleted once it's text.
 
 ## Files, screenshots, pictures
 
@@ -97,6 +102,7 @@ Type `/help` in the chat for this list.
 |---|---|
 | `/voice` | say your message (or hold F5) |
 | `/speak on\|voice\|off` | read answers aloud: every one, only those to spoken questions, or none |
+| `/speak NAME` | read them in that voice (`/speak` alone lists them; `mac`: macOS's) |
 | `/retry [think]` | answer your last message again (`think`: with the most thinking, max) |
 | `/think off\|auto\|low\|medium\|high\|xhigh\|max` | how much the model thinks, for this chat and later ones; `xhigh` is the default, `max` the slowest and most careful |
 | `/copy [code]` | copy the last answer, or its last code block |

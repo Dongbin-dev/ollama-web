@@ -1978,7 +1978,8 @@ COMMANDS = {  # name -> (arguments, what it does)
     "/claude": ("[on|off|new|resume ID] [TASK]", "have Claude Code do TASK in ~/code; /claude on sends every "
                 "message to it; resume ID continues one of your Claude Code sessions"),
     "/voice": ("", "say your message (or hold F5 while speaking); it is sent when you finish"),
-    "/speak": ("[on|voice|off]", "read answers aloud: every one, those to what you said (default), or none"),
+    "/speak": ("[on|voice|off|VOICE]", "read answers aloud: every one, those to what you said (default), or none; "
+               "or in which voice (/speak alone lists them); kept for later chats"),
     "/copy": ("[code [N]]", "copy the last answer, or its last (or Nth) code block"),
     "/undo": ("", "take back the last file change the model made"),
     "/model": ("[NAME]", "list installed models, or switch to one; kept for later chats"),
@@ -2226,7 +2227,8 @@ class Chat:
         self.claude_conversation = None  # the running Claude Code process for claude_session (ask_claude)
         self.copies = []  # names of the full versions of this chat saved at compaction (_move_full_chat)
         self._listing = []  # the chats /resume showed last, for /resume N
-        self.voice, self.speaker = voice.Voice(DATA_DIR / "voice"), voice.Speaker()  # /voice and Option+V, /speak
+        self.voice = voice.Voice(DATA_DIR / "voice")  # /voice and F5 or Option+V
+        self.speaker = voice.Speaker(voice.TTS(DATA_DIR / "voice" / "tts"), load_settings().get("speak_voices"))
         self.heard = False  # the last /voice (or F5) heard words
         self._warming, self._notes = [], []
         self._warm_lock, self._warm_at, self._warm_soon = threading.Lock(), 0, False  # see _warm_up_soon
@@ -3019,6 +3021,35 @@ class Chat:
         self.path, self.copies = None, []
         return removed
 
+    def speak(self, arg):
+        """/speak: which answers are read aloud (on, voice, off), or in which voice; /speak alone says both."""
+        speaker = self.speaker
+        if arg in ("on", "voice", "off"):
+            speaker.mode = arg
+            if arg == "off":
+                speaker.stop()
+        elif arg == voice.MAC or arg in voice.VOICES:
+            if arg != voice.MAC and not speaker.tts.ready():
+                try:
+                    speaker.tts.setup()  # once, a few minutes; Ctrl-C stops it, as anything
+                except voice.VoiceError as e:
+                    print(f"{RED}[{e}]{RESET}")
+                    return
+            for lang in ("en", "zh") if arg == voice.MAC else (voice.VOICES[arg][0],):
+                speaker.voices[lang] = arg
+            save_setting("speak_voices", speaker.voices)
+        elif arg:
+            print("usage: /speak [on|voice|off|VOICE]")
+            return
+        said = {"on": "every answer is read aloud", "voice": "answers to what you say (F5) are read aloud",
+                "off": "answers aren't read aloud"}[speaker.mode]
+        heard = lambda lang: "macOS's voice" if speaker.voices[lang] == voice.MAC else speaker.voices[lang]
+        names = lambda lang: ", ".join(n for n, (l, _) in voice.VOICES.items() if l == lang)
+        unready = f" ({' and '.join(speaker.unready())} not set up yet: macOS's until then)" if speaker.unready() else ""
+        print(f"{DIM}[{said}, English in {heard('en')} and Chinese in {heard('zh')}{unready}; your next message or "
+              f"Ctrl-C stops one. /speak on|voice|off changes which, /speak NAME the voice: {names('en')} (English), "
+              f"{names('zh')} (Chinese), or {voice.MAC} (macOS's)]{RESET}")
+
     def set_private(self, arg):
         if arg not in ("", "on", "off"):
             print("usage: /private [on|off]")
@@ -3099,15 +3130,7 @@ class Chat:
         elif cmd == "/private":
             self.set_private(arg)
         elif cmd == "/speak":
-            if arg not in ("", "on", "voice", "off"):
-                print("usage: /speak [on|voice|off]")
-                return
-            self.speaker.mode = arg or self.speaker.mode
-            if self.speaker.mode == "off":
-                self.speaker.stop()
-            said = {"on": "every answer is read aloud", "voice": "answers to what you say (F5) are read aloud",
-                    "off": "answers aren't read aloud"}[self.speaker.mode]
-            print(f"{DIM}[{said}; your next message or Ctrl-C stops one. /speak on|voice|off changes it]{RESET}")
+            self.speak(arg)
         elif cmd == "/remember":
             if not arg:
                 print("usage: /remember TEXT")
