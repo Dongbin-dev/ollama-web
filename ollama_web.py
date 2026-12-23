@@ -51,7 +51,7 @@ from pathlib import Path
 import claude_code
 import pictures
 import voice
-from servers.documents import is_pdf, pdf_text
+from servers.documents import ALL_DOC_EXTENSIONS, doc_text, is_bundle, is_document, is_keynote, is_pdf, pdf_text
 from servers import instructions as instruction_files
 from servers.images import find_file, image_problem, load_image
 
@@ -1804,7 +1804,11 @@ def drop_unreadable_images(messages, turn_start):
     return 0
 
 
-ATTACHABLE_END = re.compile(r"\.(?:png|jpe?g|gif|webp|heic|heif|tiff?|bmp|svg|pdf)(?=$|[\s'\").,;:!?])", re.IGNORECASE)
+_DOC_EXT_RE = "|".join(re.escape(e.lstrip(".")) for e in sorted(ALL_DOC_EXTENSIONS, key=len, reverse=True))
+ATTACHABLE_END = re.compile(
+    rf"\.(?:png|jpe?g|gif|webp|heic|heif|tiff?|bmp|svg|{_DOC_EXT_RE})(?=$|[\s'\").,;:!?])",
+    re.IGNORECASE,
+)
 # A macOS screenshot's name, e.g. "Screenshot 2026-11-19 at 3.58.37 PM" (older: "Screen Shot"; 24-hour clocks have
 # no AM/PM; "(2)" for a second one in the same second), with or without its extension.
 SCREENSHOT_NAME = re.compile(r"\bScreen ?shot \d{4}-\d\d-\d\d at \d{1,2}\.\d\d\.\d\d(?:\s?[AP]M)?(?: \(\d+\))?"
@@ -1832,7 +1836,7 @@ def screenshot_folder():
 
 
 def attachable_paths(text):
-    """Existing image and PDF files named in text: by a ~/ or / path (names may contain spaces), or a macOS
+    """Existing image and document files named in text: by a ~/ or / path (names may contain spaces), or a macOS
     screenshot by its name alone. Names typed without macOS's special spaces, or in another case, match."""
     text = re.sub(r"\\(.)", r"\1", text)  # undo the terminal's escaping of dragged-in paths
     found, searched_to = [], 0
@@ -1842,7 +1846,9 @@ def attachable_paths(text):
             if text[start] not in "~/" or (start and text[start - 1] not in " \t\n\r'\"("):
                 continue
             path = find_file(os.path.expanduser(text[start:match.end()]))  # None for e.g. a span too long
-            if path and path.is_file():
+            if path and (path.is_file() or is_bundle(path)):
+                if path.suffix.lower() == ".key" and not is_keynote(path):
+                    continue  # never auto-attach private key files
                 found.append(path)
                 searched_to = match.end()
                 break
@@ -1879,16 +1885,16 @@ def spelled_note(text):
 
 
 def user_message(text, vision=True, piped=""):
-    """A user message, with the image and PDF files whose paths it mentions attached, then piped input.
+    """A user message, with the image and document files whose paths it mentions attached, then piped input.
 
-    Images go to the vision model; a PDF's text is added to the message. Piped input isn't searched for
-    paths: a log that mentions a file shouldn't attach it.
+    Images go to the vision model; a document's extracted text is added to the message. Piped input isn't searched
+    for paths: a log that mentions a file shouldn't attach it.
     """
     message, images, names, documents = {"role": "user", "content": text}, [], [], []
     for path in dict.fromkeys(attachable_paths(text)):  # each file once, even if named twice
         try:
-            if is_pdf(path):
-                doc, note = pdf_text(path)
+            if is_document(path):
+                doc, note = doc_text(path)
                 documents.append(f"[Attached {path.name}, {note}]\n{cut_middle(doc, MAX_ATTACH_CHARS)}")
             elif not vision:
                 print(f"{DIM}[not attached: this model can't see images ({path.name})]{RESET}")
@@ -2964,13 +2970,32 @@ class Chat:
         print(f"Last change{elsewhere}: {tilde(path)} ({when}){'' if before is not None else ', which the model created'}")
         if current is not None and hashlib.sha256(current).hexdigest() != entry["after_sha256"]:
             print(f"{RED}[it was changed again since; undoing also removes those later changes]{RESET}")
-        diff = difflib.unified_diff((current or b"").decode("utf-8", "replace").splitlines(),
-                                    (before or b"").decode("utf-8", "replace").splitlines(), "now", "after undo",
-                                    lineterm="")
-        for line in list(diff)[:MAX_UNDO_DIFF_LINES]:
-            line = visible(line)
-            color = GREEN if line[:1] == "+" and line[:3] != "+++" else RED if line[:1] == "-" and line[:3] != "---" else ""
-            print(f"{color}{line}{RESET}" if color else line)
+        is_bin = b"\0" in (current or b"")[:8192] or b"\0" in (before or b"")[:8192]
+        if is_bin:
+            now_txt, bef_txt = None, None
+            if is_document(path):
+                with contextlib.suppress(Exception):
+                    now_txt = doc_text(current, ext=path.suffix)[0] if current else ""
+                with contextlib.suppress(Exception):
+                    bef_txt = doc_text(before, ext=path.suffix)[0] if before else ""
+            if now_txt is not None and bef_txt is not None and now_txt != bef_txt:
+                diff = difflib.unified_diff(now_txt.splitlines(), bef_txt.splitlines(), "now", "after undo", lineterm="")
+                for line in list(diff)[:MAX_UNDO_DIFF_LINES]:
+                    line = visible(line)
+                    color = GREEN if line[:1] == "+" and line[:3] != "+++" else RED if line[:1] == "-" and line[:3] != "---" else ""
+                    print(f"{color}{line}{RESET}" if color else line)
+            else:
+                after_desc = "deleted" if before is None else f"{len(before):,} bytes"
+                now_desc = "missing" if current is None else f"{len(current):,} bytes"
+                print(f"{DIM}[binary file: now {now_desc} -> after undo {after_desc}]{RESET}")
+        else:
+            diff = difflib.unified_diff((current or b"").decode("utf-8", "replace").splitlines(),
+                                        (before or b"").decode("utf-8", "replace").splitlines(), "now", "after undo",
+                                        lineterm="")
+            for line in list(diff)[:MAX_UNDO_DIFF_LINES]:
+                line = visible(line)
+                color = GREEN if line[:1] == "+" and line[:3] != "+++" else RED if line[:1] == "-" and line[:3] != "---" else ""
+                print(f"{color}{line}{RESET}" if color else line)
         discard_typeahead()
         try:
             if input("Undo this change? [y/N] ").strip().lower() not in ("y", "yes"):
@@ -2980,6 +3005,7 @@ class Chat:
         if before is None:
             path.unlink(missing_ok=True)
         else:
+            path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")  # a kill midway leaves the file as it was
             tmp.write_bytes(before)
             with contextlib.suppress(OSError):

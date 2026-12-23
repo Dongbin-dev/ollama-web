@@ -3,7 +3,7 @@
 Chat with a local Ollama model that can use tools from MCP servers. To install and use it, see
 [MANUAL.md](MANUAL.md); this file has the details. Ships with:
 
-- `web` (`servers/web.py`): `web_search`, and `web_fetch` for pages and PDFs. Search uses DuckDuckGo; when it
+- `web` (`servers/web.py`): `web_search`, and `web_fetch` for pages, PDFs and common office/ebook documents. Search uses DuckDuckGo; when it
   blocks automated searches (its bot check, which can last hours, and is common behind a company VPN, whose one
   address many people share), finds nothing or answers with pages that don't mention the search's words,
   DuckDuckGo Lite, then Brave Search, then Bing, then Wikipedia's own search (only articles, but it answered
@@ -25,7 +25,7 @@ Chat with a local Ollama model that can use tools from MCP servers. To install a
   diff, and CI checks. It can't change anything: it only runs `gh pr list/view/diff/checks` and
   `gh search prs`.
 - `code` (`servers/code.py ROOT --read-only DIR... --images-only DIR... --undo-dir DIR --scratch DIR`): `list_dir`,
-  `find_files`, `grep`, `read_file` (text and PDF), `read_image` (also QEMU's `.ppm` screendumps, and SVG drawn
+  `find_files`, `grep`, `read_file` (text and common documents), `read_image` (also QEMU's `.ppm` screendumps, and SVG drawn
   1024 px long; `region` shows part of an image enlarged, e.g. a 1px text cursor), `git` (status, log, diff, show, blame; read-only, so it needs no
   approval), `edit_file` / `write_file`, and `run_command` under ROOT (`~/code` in `mcp.json`). The file tools
   can also read, never change, the read-only folders, and see only images and folders in the images-only
@@ -44,6 +44,14 @@ Chat with a local Ollama model that can use tools from MCP servers. To install a
   and every command its text, and asks `Allow? [y/N]` (MCP elicitation). Each write first saves what it
   replaces in `~/.ollama_web/undo`, so `/undo` can put it back. The model keeps its temporary files (test scripts, screenshots, logs) in `scratch/`
   here instead of in your projects; files there older than 7 days are deleted when the server starts.
+- `docs` (`servers/docs.py ROOT... --read-only DIR... --undo-dir DIR`): `doc_info`, `doc_read`, `doc_render`,
+  `doc_create`, `doc_edit`, and `doc_convert` for common document formats — PDF (`.pdf`, including scanned page
+  rendering, merge/split/rotate), Word/rich text (`.docx`, `.doc`, `.rtf`, `.rtfd`), Spreadsheets (`.xlsx`,
+  `.xls`, `.ods`, `.csv`, `.tsv`), Presentations (`.pptx`, `.ppt`, `.odp`), Apple iWork (`.pages`, `.numbers`,
+  `.key` — genuine Keynote archives/bundles only; private `.key` files are refused), Ebooks (`.epub`), Email
+  (`.eml`, `.msg`), Safari WebArchives (`.webarchive`), and Jupyter Notebooks (`.ipynb`). Configured in `mcp.json`
+  for `~/code`, `~/Downloads`, and `~/Desktop` (`~/Documents` stays private). Every create, edit, or conversion
+  shows a diff/preview for approval (`Allow? [y/N]`) and saves an undo backup in `~/.ollama_web/undo` for `/undo`.
 
 `--yes` skips those questions (they're still printed), except for commands that look destructive or could
 send files out (`sudo`, `rm`, `git push`/`reset --hard`/`checkout .`, `curl ... | sh`, `curl -d @file`, `scp`,
@@ -56,9 +64,11 @@ private documents out of the readable folders.
 the destructive ones and after web content (only `/undo` still asks, since you started it). The changes and
 commands are still printed, and `/undo` can take back file changes, but not what a command did.
 
-Images and PDFs: mention a file's path in your message (or drag the file into the terminal) and it is
+Images and documents: mention a file's path in your message (or drag the file into the terminal) and it is
 attached, from anywhere on disk: images for the vision model (scaled to 1568 px with macOS `sips`;
-HEIC/WebP/etc. converted to JPEG, SVG drawn as PNG), a PDF as its text (about the first 40,000 characters). A screenshot can
+HEIC/WebP/etc. converted to JPEG, SVG drawn as PNG), and common documents (PDF, Word, Excel, PowerPoint,
+OpenDocument, Apple iWork, EPUB, email, WebArchive, notebooks, CSV/TSV) as their extracted text (about the first
+40,000 characters; private `.key` files are skipped). A screenshot can
 also be named alone ("Screenshot 2026-11-19 at 3.58.37 PM", found in the screenshot folder). Names typed with
 a plain space where macOS puts a special one (before AM/PM), in another case, or (for the file tools) without
 the extension still match.

@@ -88,7 +88,8 @@ To get a new version after a change, quit with `/bye` and open it again. The fir
 
 ## Files, screenshots, pictures
 
-- Put a file's path in your message, or drag the file into the chat: images and PDFs are attached.
+- Put a file's path in your message, or drag the file into the chat: images and common documents (PDF, Word,
+  Excel, PowerPoint, OpenDocument, Apple iWork, EPUB, email, notebooks) are attached.
 - "Look at my latest screenshot" works: the model can see the pictures on your Desktop (only pictures).
 - In Emacs, `M-x ollama-web-send-region` sends the selected text (or the whole buffer) with its file and
   lines; `M-x ollama-web-send-file` sends the file's path.
@@ -123,6 +124,8 @@ Type `/help` in the chat for this list.
 ## What the model can do
 
 - Read and change files under `~/code`, and run commands there.
+- Inspect, read, render, create, edit and convert common documents (PDF, Office, OpenDocument, iWork, EPUB, email,
+  notebooks) under `~/code`, `~/Downloads`, and `~/Desktop`.
 - Search the web and read pages; read your GitHub pull requests.
 - Draw diagrams, keep a plan for long tasks, and hand big searches to a helper.
 

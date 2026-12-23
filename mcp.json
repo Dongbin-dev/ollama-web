@@ -26,6 +26,17 @@
       "args": [
         "servers/github.py"
       ]
+    },
+    "docs": {
+      "command": ".venv/bin/python",
+      "args": [
+        "servers/docs.py",
+        "~/code",
+        "~/Downloads",
+        "~/Desktop",
+        "--undo-dir",
+        "~/.ollama_web/undo"
+      ]
     }
   }
 }

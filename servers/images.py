@@ -36,9 +36,16 @@ def _loose(name):
     return " ".join(unicodedata.normalize("NFC", name).split()).casefold()
 
 
+# Document extensions matched loosely when a bare filename omits its extension (.key is omitted so private keys never match).
+DOC_NAMED_EXTENSIONS = {
+    ".pdf", ".docx", ".doc", ".rtf", ".rtfd", ".odt", ".xlsx", ".xls", ".ods", ".csv", ".tsv",
+    ".pptx", ".ppt", ".odp", ".pages", ".numbers", ".epub", ".eml", ".msg", ".webarchive", ".ipynb",
+}
+
+
 def find_file(path):
     """path if it exists; else the one entry in its folder named the same apart from spacing and case, or (for
-    a name without an extension) the one image or PDF with that name; else None."""
+    a name without an extension) the one image or document with that name; else None."""
     path = Path(path)
     try:
         if path.exists():
@@ -48,7 +55,7 @@ def find_file(path):
         return None
     want = _loose(path.name)
     matches = [p for p in entries if _loose(p.name) == want]
-    named = IMAGE_EXTENSIONS | {".svg", ".pdf"}
+    named = IMAGE_EXTENSIONS | {".svg"} | DOC_NAMED_EXTENSIONS
     if not matches and path.suffix.lower() not in named:  # "...3.58.37 PM" has suffix ".37 PM"
         matches = [p for p in entries if _loose(p.stem) == want and p.suffix.lower() in named]
     return matches[0] if len(matches) == 1 else None

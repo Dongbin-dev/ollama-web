@@ -3570,6 +3570,668 @@ esac
     check("high" in res.stdout and "max" in res.stdout, f"replay.py --think choices: {res.stdout}")
 
 
+def _make_snappy_literal_block(payload: bytes) -> bytes:
+    """Encode payload as a valid raw Snappy block (varint len + literal chunks) for IWA tests."""
+    def varint(n):
+        out = bytearray()
+        while n >= 0x80:
+            out.append((n & 0x7F) | 0x80)
+            n >>= 7
+        out.append(n)
+        return bytes(out)
+    out = bytearray(varint(len(payload)))
+    pos = 0
+    while pos < len(payload):
+        chunk = payload[pos:pos + 60]
+        out.append((len(chunk) - 1) << 2)
+        out.extend(chunk)
+        pos += len(chunk)
+    return bytes(out)
+
+
+def _make_iwa_bytes(msg_type: int, payload: bytes) -> bytes:
+    """Build a minimal valid Snappy-framed iWork .iwa blob with one ArchiveInfo + Protobuf message."""
+    def varint(n):
+        out = bytearray()
+        while n >= 0x80:
+            out.append((n & 0x7F) | 0x80)
+            n >>= 7
+        out.append(n)
+        return bytes(out)
+    msg_info = b"\x08" + varint(msg_type) + b"\x18" + varint(len(payload))
+    arch_info = b"\x08\x01\x12" + varint(len(msg_info)) + msg_info
+    raw_stream = varint(len(arch_info)) + arch_info + payload
+    comp = _make_snappy_literal_block(raw_stream)
+    return bytes([0, len(comp) & 0xFF, (len(comp) >> 8) & 0xFF, (len(comp) >> 16) & 0xFF]) + comp
+
+
+@test
+def docs_formats_and_conversions():
+    import zipfile
+    from servers import documents as d
+    from servers.doclib import safe_xml_fromstring
+
+    t = fresh_dir("docs-formats")
+
+    # 1. PDF: build (with CJK + table), info, read, render, edit, merge, split
+    p1 = t / "r1.pdf"
+    p1.write_bytes(d.build_document(".pdf", "# 报告 Report\n\nHello **PDF** 你好.\n\n| K | V |\n|---|---|\n| a | 42 |", title="Report"))
+    check("Pages: 1" in d.doc_info(p1) and "Text layer: yes" in d.doc_info(p1), d.doc_info(p1))
+    txt, _ = d.doc_read(p1)
+    check("Hello PDF" in txt and "你好" in txt and "42" in txt, txt)
+    imgs = d.render_pages(p1, "1")
+    check(len(imgs) == 1 and imgs[0][1].startswith(b"\x89PNG"), "PDF renders to PNG")
+    p1.write_bytes(d.edit_document(p1, "append", content="# Page Two\n\nSecond page.")[0])
+    check("Pages: 2" in d.doc_info(p1), "PDF append adds page")
+    p1.write_bytes(d.edit_document(p1, "rotate", section="2", value="90")[0])
+    split_bytes, _ = d.convert_document([p1], ".pdf", pages="2")
+    check("Second page" in d.doc_read(split_bytes, ext=".pdf")[0], "PDF split extracts page 2")
+    p2 = t / "r2.pdf"
+    p2.write_bytes(d.build_document(".pdf", "# Part B\n\nMerged content."))
+    merged, _ = d.convert_document([p1, p2], ".pdf")
+    check("Pages: 3" in d.doc_info(merged, ext=".pdf") and "Merged content" in d.doc_read(merged, ext=".pdf")[0], "PDF merge")
+    p1.write_bytes(d.edit_document(p1, "delete", section="2")[0])
+    check("Pages: 1" in d.doc_info(p1), "PDF delete removes page")
+
+    # 2. DOCX: build, info, read, edit (cross-run replace + old_text-in-new_text replace_all + append + delete)
+    dx = t / "spec.docx"
+    dx.write_bytes(d.build_document(".docx", "# Spec\n\nAlpha **beta** alpha.\n\n| A | B |\n|---|---|\n| 1 | 2 |", title="Spec"))
+    check("Tables: 1" in d.doc_info(dx), d.doc_info(dx))
+    dx.write_bytes(d.edit_document(dx, "replace", old_text="Alpha beta", new_text="Alpha beta+", replace_all=True)[0])
+    check("Alpha beta+ alpha" in d.doc_read(dx)[0], "DOCX cross-run replace_all terminates cleanly")
+    dx.write_bytes(d.edit_document(dx, "append", content="## Added\n\nExtra line.")[0])
+    check("Extra line" in d.doc_read(dx, section="Added")[0], "DOCX append & heading section filter")
+    dx.write_bytes(d.edit_document(dx, "delete", old_text="Extra line")[0])
+    check("Extra line" not in d.doc_read(dx)[0], "DOCX delete")
+
+    # 3. RTF, RTFD bundle, legacy DOC
+    rtf = t / "note.rtf"
+    rtf.write_bytes(d.build_document(".rtf", "# Heading\n\nRich text alpha."))
+    check("Rich text alpha" in d.doc_read(rtf)[0], "RTF read")
+    rtf.write_bytes(d.edit_document(rtf, "replace", old_text="alpha", new_text="omega")[0])
+    check("omega" in d.doc_read(rtf)[0], "RTF replace")
+    rtfd = t / "bundle.rtfd"
+    rtfd.mkdir()
+    (rtfd / "TXT.rtf").write_bytes(rtf.read_bytes())
+    check(d.is_bundle(rtfd) and "omega" in d.doc_read(rtfd)[0], "RTFD bundle read")
+    if shutil.which("textutil"):
+        doc_old = t / "legacy.doc"
+        doc_old.write_bytes(d.build_document(".doc", "# Legacy\n\nWord 97 text."))
+        check("Word 97 text" in d.doc_read(doc_old)[0], "legacy .doc read/build")
+
+    # 4. Spreadsheets: XLSX (with formula fallback), ODS, CSV, TSV
+    xl = t / "sheet.xlsx"
+    xl.write_bytes(d.build_document(".xlsx", json.dumps({"Sales": [["Item", "Qty"], ["Apple", 10], ["Total", "=SUM(B2:B2)"]] })))
+    check("Sales: 3 rows x 2 cols" in d.doc_info(xl), d.doc_info(xl))
+    xtxt, _ = d.doc_read(xl, section="Sales!A1:B3")
+    check("Apple" in xtxt and "=SUM(B2:B2)" in xtxt, f"XLSX formula fallback: {xtxt}")
+    xl.write_bytes(d.edit_document(xl, "set", section="Sales!B2", value="99")[0])
+    xl.write_bytes(d.edit_document(xl, "append", section="Sales", content='["Pear", 7]')[0])
+    xl.write_bytes(d.edit_document(xl, "add_sheet", section="Meta", content="| K | V |\n|---|---|\n| yr | 2026 |")[0])
+    check("99" in d.doc_read(xl, section="Sales!B2")[0] and "Pear" in d.doc_read(xl, section="Sales")[0], "XLSX set+append")
+    check("2026" in d.doc_read(xl, section="Meta")[0], "XLSX add_sheet")
+    xl.write_bytes(d.edit_document(xl, "delete", section="Meta")[0])
+    check("Meta" not in d.doc_info(xl), "XLSX delete sheet")
+
+    for ext in (".ods", ".csv", ".tsv"):
+        sp = t / f"tab{ext}"
+        sp.write_bytes(d.build_document(ext, "| K | V |\n|---|---|\n| a | 1 |\n| b | 2 |"))
+        sp.write_bytes(d.edit_document(sp, "set", section="B2", value="77")[0])
+        sp.write_bytes(d.edit_document(sp, "append", content='["c", 3]')[0])
+        stxt, _ = d.doc_read(sp)
+        check("77" in stxt and "c" in stxt, f"{ext} edit failed: {stxt}")
+
+    # 5. Presentations: PPTX, ODP
+    for ext in (".pptx", ".odp"):
+        pr = t / f"deck{ext}"
+        pr.write_bytes(d.build_document(ext, "# Cover\n\nSub\n\n---\n\n# Plan\n\n- Step foo\n\n> Notes: Keep brief"))
+        check("Slides: 2" in d.doc_info(pr), f"{ext} info")
+        pr.write_bytes(d.edit_document(pr, "replace", old_text="foo", new_text="foobar", replace_all=True)[0])
+        pr.write_bytes(d.edit_document(pr, "append", content="# Wrap\n\n- Done")[0])
+        pr.write_bytes(d.edit_document(pr, "delete", section="1")[0])
+        ptxt, _ = d.doc_read(pr)
+        check("Step foobar" in ptxt and "Keep brief" in ptxt and "Done" in ptxt, f"{ext} edits: {ptxt}")
+
+    # 6. Apple iWork (.pages Preview.pdf, .key bundle with Snappy IWA, .numbers IWA, and private .key security)
+    pages_zip = t / "memo.pages"
+    with zipfile.ZipFile(pages_zip, "w") as zf:
+        zf.writestr("QuickLook/Preview.pdf", p2.read_bytes())
+    check("QuickLook Preview PDF: yes" in d.doc_info(pages_zip), "Pages info")
+    check("Merged content" in d.doc_read(pages_zip)[0], "Pages Preview.pdf text")
+    check(d.render_pages(pages_zip, "1")[0][1].startswith(b"\x89PNG"), "Pages doc_render")
+    check(d.convert_document([pages_zip], ".pdf")[0].startswith(b"%PDF-"), "Pages -> PDF extracts Preview.pdf")
+
+    key_bundle = t / "talk.key"
+    (key_bundle / "Index").mkdir(parents=True)
+    tswp_text = "Keynote IWA Slide Text".encode("utf-8")
+    tswp_payload = b"\x1a" + bytes([len(tswp_text)]) + tswp_text  # field 3 (wire type 2) string
+    (key_bundle / "Index" / "Slide.iwa").write_bytes(_make_iwa_bytes(2001, tswp_payload))
+    check(d.is_keynote(key_bundle) and d.is_bundle(key_bundle) and d.is_document(key_bundle), "genuine Keynote bundle detected")
+    check("Keynote IWA Slide Text" in d.doc_read(key_bundle)[0], "Keynote Snappy+Protobuf IWA read")
+
+    num_zip = t / "budget.numbers"
+    cell_s = "Quarterly Revenue".encode("utf-8")
+    entry_pb = b"\x1a" + bytes([len(cell_s)]) + cell_s
+    list_pb = b"\x1a" + bytes([len(entry_pb)]) + entry_pb
+    with zipfile.ZipFile(num_zip, "w") as zf:
+        zf.writestr("Index/Tables/DataList.iwa", _make_iwa_bytes(6005, list_pb))
+    check("Quarterly Revenue" in d.doc_read(num_zip)[0], "Numbers TST.TableDataList IWA read")
+
+    priv_key = t / "tls.key"
+    priv_key.write_text("-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n")
+    fake_zip_key = t / "not_keynote.key"
+    with zipfile.ZipFile(fake_zip_key, "w") as zf:
+        zf.writestr("secret.txt", "top secret")
+    check(not d.is_keynote(priv_key) and not d.is_document(priv_key), "PEM .key is NOT Keynote")
+    check(not d.is_keynote(fake_zip_key) and not d.is_document(fake_zip_key), "arbitrary ZIP .key is NOT Keynote")
+
+    # 7. EPUB, EML, WebArchive, IPYNB
+    ep = t / "book.epub"
+    ep.write_bytes(d.build_document(".epub", "# Ch 1\n\nOpening line.\n\n# Ch 2\n\nClosing line.", title="Book"))
+    check("Chapters: 2" in d.doc_info(ep) and "Opening line" in d.doc_read(ep, section="1")[0], "EPUB info/read")
+    check(d.render_pages(ep, "1")[0][1].startswith(b"\x89PNG"), "EPUB renders to PNG")
+    ep.write_bytes(d.edit_document(ep, "replace", old_text="Opening", new_text="First")[0])
+    check("First line" in d.doc_read(ep)[0], "EPUB edit")
+
+    em = t / "mail.eml"
+    em.write_bytes(d.build_document(".eml", json.dumps({"from": "a@x.test", "to": "b@x.test", "subject": "Hello", "body": "Body text"})))
+    check("Subject: Hello" in d.doc_info(em) and "Body text" in d.doc_read(em)[0], "EML info/read")
+    em.write_bytes(d.edit_document(em, "replace", old_text="Body text", new_text="Updated body")[0])
+    check("Updated body" in d.doc_read(em)[0], "EML edit")
+
+    wa = t / "page.webarchive"
+    wa.write_bytes(d.build_document(".webarchive", "# Saved\n\nArchived paragraph.", title="Saved"))
+    check("Archived paragraph" in d.doc_read(wa)[0], "WebArchive build/read")
+
+    nb = t / "analysis.ipynb"
+    nb.write_bytes(d.build_document(".ipynb", "# Intro\n\n```python\nx = 1 + 1\n```"))
+    check("1 code, 1 markdown" in d.doc_info(nb), d.doc_info(nb))
+    nb.write_bytes(d.edit_document(nb, "append", section="code", content="print(x)")[0])
+    nb.write_bytes(d.edit_document(nb, "replace", old_text="1 + 1", new_text="2 + 2")[0])
+    check("2 + 2" in d.doc_read(nb, section="code")[0] and "print(x)" in d.doc_read(nb)[0], "IPYNB edits")
+
+    # 8. Cross-format conversions & XXE guard
+    conv_json, _ = d.convert_document([xl], ".json")
+    check("Apple" in conv_json.decode() and "99" in conv_json.decode(), "XLSX -> JSON preserves cells")
+    conv_pdf, _ = d.convert_document([dx], ".pdf")
+    check("Alpha beta+" in d.doc_read(conv_pdf, ext=".pdf")[0], "DOCX -> PDF conversion")
+    try:
+        safe_xml_fromstring(b'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><r>&xxe;</r>')
+        check(False, "XML ENTITY must be rejected")
+    except ValueError as e:
+        check("ENTITY" in str(e), str(e))
+
+
+@test
+def docs_mcp_server_and_security():
+    import builtins
+    import ollama_web as o
+    # Verify real mcp.json registers docs with ~/code, ~/Downloads, ~/Desktop
+    real_cfg = json.loads((PROJECT / "mcp.json").read_text())["mcpServers"]
+    check("docs" in real_cfg, "mcp.json registers docs server")
+    dargs = real_cfg["docs"]["args"]
+    check(dargs[:4] == ["servers/docs.py", "~/code", "~/Downloads", "~/Desktop"], f"docs args: {dargs}")
+
+    t = fresh_dir("docs-mcp")
+    rw, ro, outside, undo = t / "rw", t / "ro", t / "outside", t / "undo"
+    for folder in (rw, ro, outside, undo):
+        folder.mkdir()
+    (rw / ".git").mkdir()
+    secret_out = outside / "secret.pdf"
+    from servers import documents as d
+    secret_out.write_bytes(d.build_document(".pdf", "Secret outside root"))
+    (rw / "escape.pdf").symlink_to(secret_out)
+    (rw / "tls.key").write_text("-----BEGIN PRIVATE KEY-----\nPRIVATE\n-----END PRIVATE KEY-----\n")
+    (rw / ".env").write_text("API_KEY=123\n")
+    ro_pdf = ro / "readonly.pdf"
+    ro_pdf.write_bytes(d.build_document(".pdf", "Read only content"))
+
+    # Genuine Keynote bundle in rw should be readable
+    key_b = rw / "slides.key"
+    (key_b / "Index").mkdir(parents=True)
+    msg = "Deck Text".encode("utf-8")
+    (key_b / "Index" / "S.iwa").write_bytes(_make_iwa_bytes(2001, b"\x1a" + bytes([len(msg)]) + msg))
+
+    cfg = t / "mcp.json"
+    cfg.write_text(json.dumps({"mcpServers": {
+        "docs": {"command": PYTHON, "args": [str(PROJECT / "servers" / "docs.py"), str(rw),
+                                             "--read-only", str(ro), "--undo-dir", str(undo)]}
+    }}))
+
+    hub = o.McpHub(cfg, auto_approve=True)
+    try:
+        names = {tool["function"]["name"] for tool in hub.tools}
+        check(names == {"doc_info", "doc_read", "doc_render", "doc_create", "doc_edit", "doc_convert"}, f"tools: {names}")
+        check(hub.read_only["doc_info"] and hub.read_only["doc_read"] and hub.read_only["doc_render"], "read_only annotations")
+        check({"doc_create", "doc_edit", "doc_convert"} <= hub.local_changes, "local_changes annotations")
+        with contextlib.redirect_stdout(io.StringIO()):
+            (res, _), = hub.call_tools([("doc_create", {"path": "memo.docx", "content": "# Memo\n\nInitial text."})])
+            check("Created memo.docx" in res, res)
+            (res, _), = hub.call_tools([("doc_edit", {"path": "memo.docx", "action": "replace", "old_text": "Initial", "new_text": "Revised"})])
+            check("Updated memo.docx" in res, res)
+            (res, _), = hub.call_tools([("doc_convert", {"source": "memo.docx", "target": "memo.pdf"})])
+            check("Created memo.pdf" in res, res)
+            (res, imgs), = hub.call_tools([("doc_render", {"path": "memo.pdf", "pages": "1"})])
+            check(len(imgs) == 1, f"rendered 1 PNG: {res}")
+            # Read-only folder: read allowed, write refused
+            (res, _), = hub.call_tools([("doc_read", {"path": str(ro_pdf)})])
+            check("Read only content" in res, res)
+            (res, _), = hub.call_tools([("doc_edit", {"path": str(ro_pdf), "action": "append", "content": "x"})])
+            check("read-only" in res.lower(), res)
+            # Symlink escape, outside folder, .git, secrets refused
+            for call, expect in (
+                (("doc_read", {"path": "escape.pdf"}), "outside"),
+                (("doc_read", {"path": str(secret_out)}), "outside"),
+                (("doc_create", {"path": ".git/x.pdf", "content": "x"}), ".git"),
+                (("doc_read", {"path": "tls.key"}), "secrets"),
+                (("doc_create", {"path": "new.key", "content": "x"}), "secrets"),
+                (("doc_read", {"path": ".env"}), "secrets"),
+            ):
+                (res, _), = hub.call_tools([call])
+                check(expect in res.lower(), f"{call}: expected {expect!r} in {res!r}")
+            # Genuine Keynote readable
+            (res, _), = hub.call_tools([("doc_read", {"path": "slides.key"})])
+            check("Deck Text" in res, f"Keynote read failed: {res}")
+    finally:
+        hub.close()
+
+    # Declined elicitation leaves file unchanged
+    hub_ask = o.McpHub(cfg, auto_approve=False)
+    old_input = builtins.input
+    builtins.input = lambda prompt="": "n"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            (res, _), = hub_ask.call_tools([("doc_create", {"path": "declined.pdf", "content": "no"})])
+        check("declined" in res.lower() and not (rw / "declined.pdf").exists(), f"decline failed: {res}")
+    finally:
+        builtins.input = old_input
+        hub_ask.close()
+
+
+@test
+def docs_attachments_code_and_binary_undo():
+    import builtins
+    import zipfile
+    import ollama_web as o
+    from servers import documents as d, web
+
+    t = fresh_dir("docs-wiring")
+    dx = t / "notes.docx"
+    dx.write_bytes(d.build_document(".docx", "# Meeting\n\nAction item alpha."))
+    xl = t / "data.xlsx"
+    xl.write_bytes(d.build_document(".xlsx", "| Col | Val |\n|---|---|\n| k | 123 |"))
+    priv_key = t / "secret.key"
+    priv_key.write_text("-----BEGIN RSA PRIVATE KEY-----\nSECRET\n-----END RSA PRIVATE KEY-----\n")
+    key_bundle = t / "deck.key"
+    (key_bundle / "Index").mkdir(parents=True)
+    s = "Keynote Auto Attach".encode("utf-8")
+    (key_bundle / "Index" / "S.iwa").write_bytes(_make_iwa_bytes(2001, b"\x1a" + bytes([len(s)]) + s))
+
+    # Chat auto-attachment: attaches .docx, .xlsx, Keynote bundle; skips private .key
+    found = o.attachable_paths(f"check {dx} and {xl} and {key_bundle} and {priv_key}")
+    check(dx in found and xl in found and key_bundle in found and priv_key not in found, f"attachable_paths: {found}")
+    with contextlib.redirect_stdout(io.StringIO()):
+        msg = o.user_message(f"summarize {dx} and {key_bundle} and {priv_key}")
+    check("Action item alpha" in msg["content"] and "Keynote Auto Attach" in msg["content"], "doc text attached")
+    check("RSA PRIVATE KEY" not in msg["content"], "private key never attached")
+
+    # servers/code.py: read_file reads binary docs in root, and images-only still hides docs & bundles
+    root, desk = t / "root", t / "desk"
+    root.mkdir(); desk.mkdir()
+    (root / "spec.docx").write_bytes(dx.read_bytes())
+    (desk / "secret.docx").write_bytes(dx.read_bytes())
+    pages_b = desk / "private.pages"
+    (pages_b / "QuickLook").mkdir(parents=True)
+    (pages_b / "QuickLook" / "Preview.pdf").write_bytes(d.build_document(".pdf", "Private desktop pages"))
+    c = code_server(root, "--images-only", str(desk))
+    check("Action item alpha" in c.read_file("spec.docx"), "code.py read_file extracts DOCX")
+    check("private.pages" not in c.list_dir(str(desk)) and "secret.docx" not in c.list_dir(str(desk)),
+          "images-only hides DOCX and .pages bundle")
+    for blocked in (lambda: c.read_file(str(desk / "secret.docx")), lambda: c.read_file(str(pages_b))):
+        try:
+            blocked()
+            check(False, "images-only must block documents and bundles")
+        except c.ToolError:
+            pass
+
+    # servers/web.py: page_text extracts fetched DOCX bytes
+    old_fetch = web.http_fetch
+    web.http_fetch = lambda url, data=None, timeout=20: (
+        dx.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", None
+    )
+    try:
+        check("Action item alpha" in web.page_text("https://example.test/doc.docx"), "web_fetch extracts DOCX")
+    finally:
+        web.http_fetch = old_fetch
+
+    # /undo with binary DOCX shows readable text diff and restores prior bytes
+    undo = t / "undo"
+    undo.mkdir()
+    cfg = t / "mcp.json"
+    cfg.write_text(json.dumps({"mcpServers": {
+        "docs": {"command": PYTHON, "args": [str(PROJECT / "servers" / "docs.py"), str(root), "--undo-dir", str(undo)]}
+    }}))
+    before_bytes = (root / "spec.docx").read_bytes()
+    old_sess, old_undo_dir, old_input = o.SESSION, o.UNDO_DIR, builtins.input
+    os.environ["OLLAMA_WEB_SESSION"] = o.SESSION = "DOCUNDO"
+    o.UNDO_DIR = undo
+    hub = o.McpHub(cfg, auto_approve=True)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            hub.call_tools([("doc_edit", {"path": "spec.docx", "action": "replace", "old_text": "alpha", "new_text": "beta"})])
+        check("Action item beta" in d.doc_read(root / "spec.docx")[0], "DOCX edited before undo")
+        chat = type("C", (), {"pending_notes": []})()
+        builtins.input = lambda prompt="": "y"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            o.Chat.undo(chat)
+        printed = buf.getvalue()
+        check("-Action item beta." in printed and "+Action item alpha." in printed, f"binary undo diff: {printed}")
+        check((root / "spec.docx").read_bytes() == before_bytes, "/undo restored exact prior DOCX bytes")
+    finally:
+        hub.close()
+        o.SESSION, o.UNDO_DIR, builtins.input = old_sess, old_undo_dir, old_input
+        os.environ["OLLAMA_WEB_SESSION"] = old_sess
+
+
+@test
+def docs_review_fixes():
+    """Regression tests for all 6 code-review findings on the document tools."""
+    import email
+    import email.message
+    import email.policy
+    import zipfile
+    import docx
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    import pptx
+    import ollama_web as o
+    from servers import documents as d, web
+    from servers.doclib import odf_fmt
+
+    t = fresh_dir("docs-review-fixes")
+
+    # 1a. File safety: iWork bundle symlinks escaping bundle must be rejected (all entry points + MCP server)
+    rw, outside = t / "rw", t / "outside"
+    rw.mkdir(); outside.mkdir()
+    secret_pdf = outside / "secret.pdf"
+    secret_pdf.write_bytes(d.build_document(".pdf", "OUTSIDE_SECRET_PDF"))
+    secret_xml = outside / "secret.xml"
+    secret_xml.write_text("<doc>OUTSIDE_SECRET_XML</doc>")
+    secret_iwa_dir = outside / "iwa_dir"
+    secret_iwa_dir.mkdir()
+    s_msg = b"OUTSIDE_SECRET_IWA"
+    (secret_iwa_dir / "Doc.iwa").write_bytes(_make_iwa_bytes(2001, b"\x1a" + bytes([len(s_msg)]) + s_msg))
+    secret_zip = outside / "Index.zip"
+    with zipfile.ZipFile(secret_zip, "w") as zf:
+        zf.writestr("Doc.iwa", (secret_iwa_dir / "Doc.iwa").read_bytes())
+
+    b_pdf = rw / "link_pdf.pages"
+    (b_pdf / "QuickLook").mkdir(parents=True)
+    (b_pdf / "QuickLook" / "Preview.pdf").symlink_to(secret_pdf)
+
+    b_qdir = rw / "link_qdir.pages"
+    b_qdir.mkdir()
+    (b_qdir / "QuickLook").symlink_to(outside)
+
+    b_zip = rw / "link_zip.pages"
+    b_zip.mkdir()
+    (b_zip / "Index.zip").symlink_to(secret_zip)
+
+    b_idx = rw / "link_idx.pages"
+    b_idx.mkdir()
+    (b_idx / "Index").symlink_to(secret_iwa_dir)
+
+    b_xml = rw / "link_xml.pages"
+    b_xml.mkdir()
+    (b_xml / "index.xml").symlink_to(secret_xml)
+
+    b_key = rw / "link_key.key"
+    b_key.mkdir()
+    (b_key / "Index").symlink_to(secret_iwa_dir)
+    check(not d.is_keynote(b_key), "symlinked Index/ inside .key must not pass is_keynote")
+
+    for bad_bundle in (b_pdf, b_qdir, b_zip, b_idx, b_xml, b_key):
+        try:
+            d.doc_read(bad_bundle)
+            check(False, f"symlink escape inside {bad_bundle.name} should have been refused")
+        except ValueError:
+            pass
+
+    cfg = t / "mcp.json"
+    cfg.write_text(json.dumps({"mcpServers": {
+        "docs": {"command": PYTHON, "args": [str(PROJECT / "servers" / "docs.py"), str(rw)]}
+    }}))
+    hub = o.McpHub(cfg, auto_approve=True)
+    try:
+        for bad_name in ("link_pdf.pages", "link_idx.pages", "link_xml.pages", "link_zip.pages"):
+            (res, _), = hub.call_tools([("doc_read", {"path": bad_name})])
+            check("OUTSIDE_SECRET" not in res and "symlink" in res.lower(), f"MCP should refuse {bad_name}: {res}")
+    finally:
+        hub.close()
+
+    # 1b. File safety: enforce unpacked-size limit on downloaded Office files (zip bomb protection)
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", b"0" * (32 * 1024 * 1024))  # ~32 KB compressed, 32 MB uncompressed
+    bomb_bytes = bomb_buf.getvalue()
+    check(len(bomb_bytes) < 200_000, f"zip bomb should be small compressed ({len(bomb_bytes)} B)")
+    old_fetch = web.http_fetch
+    web.http_fetch = lambda url, data=None, timeout=20: (
+        bomb_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", None
+    )
+    try:
+        try:
+            web.page_text("https://example.test/bomb.docx")
+            check(False, "web_fetch must reject Office zip bomb exceeding unpacked limit")
+        except web.ToolError as e:
+            check("limit" in str(e).lower() or "expands" in str(e).lower(), str(e))
+    finally:
+        web.http_fetch = old_fetch
+
+    # Also verify direct _open_docx / _open_xlsx / _open_pptx enforce MAX_ZIP_UNCOMPRESSED
+    import servers.doclib as doclib_mod
+    old_cap = doclib_mod.MAX_ZIP_UNCOMPRESSED
+    doclib_mod.MAX_ZIP_UNCOMPRESSED = 1_000_000
+    try:
+        for ext in (".docx", ".xlsx", ".pptx"):
+            try:
+                d.doc_read(bomb_bytes, ext=ext)
+                check(False, f"direct {ext} read must enforce MAX_ZIP_UNCOMPRESSED")
+            except ValueError as e:
+                check("limit" in str(e).lower() or "expands" in str(e).lower(), str(e))
+    finally:
+        doclib_mod.MAX_ZIP_UNCOMPRESSED = old_cap
+
+    # 2. ODS: in-place edit preserves row 2,001+, formulas, styles, and untouched sheets
+    ods_content = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" '
+        'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+        'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+        'xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" office:version="1.2">\n'
+        '  <office:automatic-styles>\n'
+        '    <style:style style:name="ceBold" style:family="table-cell"><style:text-properties fo:font-weight="bold"/></style:style>\n'
+        '  </office:automatic-styles>\n'
+        '  <office:body><office:spreadsheet>\n'
+        '    <table:table table:name="Sheet1">\n'
+        '      <table:table-row>\n'
+        '        <table:table-cell table:style-name="ceBold" office:value-type="string"><text:p>OrigA1</text:p></table:table-cell>\n'
+        '        <table:table-cell table:formula="of:=SUM([.C1:.C2])" office:value-type="float" office:value="30"><text:p>30</text:p></table:table-cell>\n'
+        '        <table:table-cell office:value-type="float" office:value="10"><text:p>10</text:p></table:table-cell>\n'
+        '      </table:table-row>\n'
+        '      <table:table-row>\n'
+        '        <table:table-cell table:number-columns-repeated="2"/>\n'
+        '        <table:table-cell office:value-type="float" office:value="20"><text:p>20</text:p></table:table-cell>\n'
+        '      </table:table-row>\n'
+        '      <table:table-row table:number-rows-repeated="1998"><table:table-cell/></table:table-row>\n'
+        '      <table:table-row>\n'
+        '        <table:table-cell office:value-type="string"><text:p>Row2001Sentinel</text:p></table:table-cell>\n'
+        '      </table:table-row>\n'
+        '    </table:table>\n'
+        '  </office:spreadsheet></office:body>\n'
+        '</office:document-content>\n'
+    )
+    ods_path = t / "big.ods"
+    ods_path.write_bytes(odf_fmt._pack_odf("application/vnd.oasis.opendocument.spreadsheet", ods_content))
+    ods_edited, _ = d.edit_document(ods_path, "set", section="Sheet1!A1", value="UpdatedA1")
+    ods_path.write_bytes(ods_edited)
+    with zipfile.ZipFile(ods_path, "r") as zf:
+        xml_after = zf.read("content.xml").decode("utf-8")
+    check("UpdatedA1" in xml_after, "ODS A1 updated")
+    check("Row2001Sentinel" in xml_after, "ODS row 2001 preserved")
+    check('table:formula="of:=SUM([.C1:.C2])"' in xml_after, f"ODS formula preserved: {xml_after[:600]}")
+    check('xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2"' in xml_after, "ODS xmlns:of preserved")
+    check('style:name="ceBold"' in xml_after and 'table:style-name="ceBold"' in xml_after, "ODS style preserved")
+    r2001_txt, _ = d.doc_read(ods_path, section="Sheet1!A2001")
+    check("Row2001Sentinel" in r2001_txt, f"ODS row 2001 still at row 2001: {r2001_txt}")
+    ods_appended, _ = d.edit_document(ods_path, "append", section="Sheet1", content='["Row2002Added", 42]')
+    ods_path.write_bytes(ods_appended)
+    r2002_txt, _ = d.doc_read(ods_path, section="Sheet1!A2001:B2002")
+    check("Row2001Sentinel" in r2002_txt and "Row2002Added" in r2002_txt, f"ODS append after row 2001: {r2002_txt}")
+
+    # 3a. DOCX: text replacement after (and inside) a hyperlink uses exact offsets and preserves hyperlink
+    doc = docx.Document()
+    p = doc.add_paragraph()
+    p.add_run("See ")
+    r_id = p.part.relate_to("https://example.com/docs", docx.opc.constants.RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
+    hl = OxmlElement("w:hyperlink")
+    hl.set(qn("r:id"), r_id)
+    hrun = OxmlElement("w:r")
+    ht = OxmlElement("w:t")
+    ht.text = "docs"
+    hrun.append(ht)
+    hl.append(hrun)
+    p._p.append(hl)
+    p.add_run(" and appendix.")
+    dx_hl = t / "hyperlink.docx"
+    doc.save(str(dx_hl))
+    dx_hl.write_bytes(d.edit_document(dx_hl, "replace", old_text="appendix", new_text="handbook")[0])
+    doc2 = docx.Document(str(dx_hl))
+    check(doc2.paragraphs[0].text == "See docs and handbook.", f"DOCX post-hyperlink replace: {doc2.paragraphs[0].text!r}")
+    check(len(doc2.paragraphs[0]._p.xpath("w:hyperlink")) == 1, "DOCX hyperlink element preserved")
+    dx_hl.write_bytes(d.edit_document(dx_hl, "replace", old_text="docs", new_text="guide")[0])
+    doc3 = docx.Document(str(dx_hl))
+    check(doc3.paragraphs[0].text == "See guide and handbook.", f"DOCX inside-hyperlink replace: {doc3.paragraphs[0].text!r}")
+    check(len(doc3.paragraphs[0]._p.xpath("w:hyperlink")) == 1, "DOCX hyperlink preserved on inner edit")
+
+    # 3b. PPTX: replacement after a soft line break (<a:br/>) uses exact offsets
+    prs = pptx.Presentation()
+    sl = prs.slides.add_slide(prs.slide_layouts[1])
+    sl.shapes.title.text = "Breaks"
+    tf = sl.placeholders[1].text_frame
+    p0 = tf.paragraphs[0]
+    p0.add_run().text = "Line one"
+    br = OxmlElement("a:br")
+    p0._p.append(br)
+    p0.add_run().text = "and appendix"
+    px_br = t / "breaks.pptx"
+    prs.save(str(px_br))
+    px_br.write_bytes(d.edit_document(px_br, "replace", old_text="appendix", new_text="handbook")[0])
+    prs2 = pptx.Presentation(str(px_br))
+    got_p = prs2.slides[0].placeholders[1].text_frame.paragraphs[0].text
+    check("Line one" in got_p and "and handbook" in got_p and "appenhandbook" not in got_p, f"PPTX post-break replace: {got_p!r}")
+
+    # 3c. RTF: append and replace preserve existing bold formatting
+    rtf_bold = t / "bold.rtf"
+    rtf_bold.write_bytes(rb"{\rtf1\ansi\deff0 {\b Bold intro} and normal text.}")
+    rtf_bold.write_bytes(d.edit_document(rtf_bold, "append", content="Added closing paragraph.")[0])
+    raw_after_append = rtf_bold.read_bytes().decode("latin1")
+    txt_after_append, _ = d.doc_read(rtf_bold)
+    check("\\b" in raw_after_append, f"RTF append must keep bold formatting: {raw_after_append[:400]}")
+    check("Bold intro" in txt_after_append and "Added closing paragraph" in txt_after_append, txt_after_append)
+    rtf_bold.write_bytes(d.edit_document(rtf_bold, "replace", old_text="normal", new_text="plain")[0])
+    raw_after_rep = rtf_bold.read_bytes().decode("latin1")
+    check("\\b" in raw_after_rep and "plain text" in d.doc_read(rtf_bold)[0], "RTF replace keeps bold formatting")
+
+    # 4a. EPUB: append preserves existing chapter links, formatting, CSS, and metadata
+    ep = t / "rich.epub"
+    with zipfile.ZipFile(ep, "w") as zf:
+        zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml",
+                    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        zf.writestr("OEBPS/style.css", "body { font-family: serif; }\n")
+        zf.writestr("OEBPS/ch1.xhtml",
+                    '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+                    '<head><title>Intro</title><link rel="stylesheet" href="style.css"/></head>'
+                    '<body><h1>Intro</h1><p>Visit <a href="https://example.com/ref"><strong>reference link</strong></a> now.</p></body></html>')
+        zf.writestr("OEBPS/nav.xhtml",
+                    '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+                    '<head><title>TOC</title></head><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Intro</a></li></ol></nav></body></html>')
+        zf.writestr("OEBPS/content.opf",
+                    '<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:1</dc:identifier>'
+                    '<dc:title>Rich Book</dc:title><dc:creator>Author Name</dc:creator><dc:language>en</dc:language></metadata>'
+                    '<manifest><item id="css" href="style.css" media-type="text/css"/>'
+                    '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+                    '<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="ch1"/></spine></package>')
+    ep.write_bytes(d.edit_document(ep, "append", content="# Chapter Two\n\nSecond chapter text.")[0])
+    with zipfile.ZipFile(ep, "r") as zf:
+        ch1_after = zf.read("OEBPS/ch1.xhtml").decode("utf-8")
+        check("OEBPS/style.css" in zf.namelist(), "EPUB append preserves CSS file")
+        check('<a href="https://example.com/ref"><strong>reference link</strong></a>' in ch1_after,
+              f"EPUB append preserves existing links & formatting: {ch1_after}")
+    check("Chapters: 2" in d.doc_info(ep) and "Author: Author Name" in d.doc_info(ep), d.doc_info(ep))
+    ep_txt, _ = d.doc_read(ep)
+    check("reference link" in ep_txt and "Second chapter text" in ep_txt, ep_txt)
+
+    # 4b. Multipart email: append inserts text into message body (both plain & HTML) and preserves attachments
+    m = email.message.EmailMessage()
+    m["From"] = "alice@example.test"
+    m["To"] = "bob@example.test"
+    m["Subject"] = "Status Update"
+    m.set_content("Initial plain body.")
+    m.add_alternative(
+        '<html><body><p>Initial <b>bold</b> <a href="https://example.com">link</a>.</p></body></html>',
+        subtype="html",
+    )
+    m.add_attachment(b"%PDF-1.4\nFAKE", maintype="application", subtype="pdf", filename="report.pdf")
+    em = t / "multi.eml"
+    em.write_bytes(m.as_bytes())
+    em.write_bytes(d.edit_document(em, "append", content="Appended inside body.")[0])
+    em_txt, _ = d.doc_read(em)
+    check("Initial plain body." in em_txt and "Appended inside body." in em_txt, f"multipart EML read: {em_txt}")
+    reparsed = email.message_from_bytes(em.read_bytes(), policy=email.policy.default)
+    plain_found = html_found = att_found = False
+    for part in reparsed.walk():
+        if part.is_multipart():
+            continue
+        if part.get_filename() == "report.pdf":
+            check(part.get_payload(decode=True) == b"%PDF-1.4\nFAKE", "multipart EML attachment preserved")
+            att_found = True
+        elif part.get_content_type() == "text/plain":
+            body_p = part.get_content()
+            check("Initial plain body." in body_p and "Appended inside body." in body_p, f"EML plain part: {body_p}")
+            plain_found = True
+        elif part.get_content_type() == "text/html":
+            body_h = part.get_content()
+            check('<b>bold</b>' in body_h and '<a href="https://example.com">link</a>' in body_h and "Appended inside body." in body_h,
+                  f"EML html part: {body_h}")
+            html_found = True
+    check(plain_found and html_found and att_found, "all multipart EML parts verified")
+
+    # 5. XLSX export: convert_document honors pages="Summary!A1" and ranges
+    xl_multi = t / "multi.xlsx"
+    xl_multi.write_bytes(d.build_document(".xlsx", json.dumps({
+        "Raw": [["WrongCol1", "WrongCol2"], [1, 2], [3, 4]],
+        "Summary": [["Metric", "Value"], ["Revenue", 420], ["Profit", 99]],
+    })))
+    csv_a1, _ = d.convert_document([xl_multi], ".csv", pages="Summary!A1")
+    check(csv_a1.decode("utf-8").strip() == "Metric", f"XLSX Summary!A1 export: {csv_a1!r}")
+    csv_rng, _ = d.convert_document([xl_multi], ".csv", pages="Summary!A1:B2")
+    check(csv_rng.decode("utf-8") == "Metric,Value\nRevenue,420\n", f"XLSX Summary!A1:B2 export: {csv_rng!r}")
+    csv_sheet, _ = d.convert_document([xl_multi], ".csv", pages="Summary")
+    check("WrongCol1" not in csv_sheet.decode("utf-8") and "Profit,99" in csv_sheet.decode("utf-8"), f"XLSX Summary export: {csv_sheet!r}")
+    json_rng, _ = d.convert_document([xl_multi], ".json", pages="Summary!A2:B3")
+    parsed_json = json.loads(json_rng.decode("utf-8"))
+    check(list(parsed_json.keys()) == ["Summary"] and parsed_json["Summary"] == [["Revenue", 420], ["Profit", 99]],
+          f"XLSX JSON range export: {parsed_json}")
+
+
 # --- Runner ---------------------------------------------------------------------------------------
 
 if __name__ == "__main__":

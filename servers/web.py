@@ -31,7 +31,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated
 
-from documents import pdf_text
+from documents import MAX_ZIP_UNCOMPRESSED, check_zip_safety, doc_text, pdf_text
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -438,13 +438,38 @@ class _TextExtractor(HTMLParser):
         self.parts.append(data)
 
 
+_WEB_DOC_MIMES = {
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.oasis.opendocument.text": ".odt",
+    "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+    "application/vnd.oasis.opendocument.presentation": ".odp",
+    "application/epub+zip": ".epub",
+    "application/rtf": ".rtf",
+    "text/rtf": ".rtf",
+    "application/msword": ".doc",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.ms-powerpoint": ".ppt",
+}
+_WEB_DOC_EXTS = frozenset(_WEB_DOC_MIMES.values())
+_WEB_ZIP_DOC_EXTS = frozenset({".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub"})
+
+
 def page_text(url):
     body, kind, charset = http_fetch(url)
-    if kind == "application/pdf" or body.startswith(b"%PDF-"):
+    url_ext = Path(urllib.parse.urlsplit(url).path).suffix.lower()
+    doc_ext = ".pdf" if body.startswith(b"%PDF-") else _WEB_DOC_MIMES.get(kind) or (
+        url_ext if url_ext in _WEB_DOC_EXTS else ""
+    )
+    if doc_ext:
         if len(body) > MAX_DOWNLOAD_BYTES:
-            raise ToolError(f"{url}: the PDF is over {MAX_DOWNLOAD_BYTES // 1_000_000} MB")
+            raise ToolError(f"{url}: the document is over {MAX_DOWNLOAD_BYTES // 1_000_000} MB")
         try:
-            return pdf_text(body)[0]
+            if doc_ext in _WEB_ZIP_DOC_EXTS:
+                check_zip_safety(body, limit=min(MAX_DOWNLOAD_BYTES, MAX_ZIP_UNCOMPRESSED))
+            return doc_text(body, ext=doc_ext)[0]
         except ValueError as e:
             raise ToolError(f"{url}: {e}") from e
     if kind in ("text/html", "application/xhtml+xml") or looks_like_html(body):

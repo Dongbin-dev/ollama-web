@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
 
-from documents import is_pdf, pdf_text
+from documents import doc_text, is_binary_document, is_bundle
 import instructions
 from images import find_file, is_image, is_picture, load_image, parse_region
 from mcp.server.mcpserver import Context, Elicit, ElicitationResult, Image, MCPServer, Resolve
@@ -190,7 +190,7 @@ _read_only_note = (
 mcp = MCPServer(
     "code",
     instructions=(
-        f"You can read files under {ROOT} with list_dir, find_files, grep, read_file (text and PDF) and "
+        f"You can read files under {ROOT} with list_dir, find_files, grep, read_file (text and common documents) and "
         f"read_image (to look at pictures and screenshots); paths are relative to it. Searching all of it is "
         f"slow, so pass a project folder as path. Top-level folders: {', '.join(_top_folders())}.{_read_only_note} "
         f"Change files only when the user asks: read the file first, prefer edit_file with exact current text "
@@ -220,9 +220,9 @@ def _images_only(p):
 
 
 def _visible(p):
-    """Whether the file tools may show or open p: in an images-only folder, only folders and pictures (images
-    and SVG drawings)."""
-    return not _images_only(p) or p.is_dir() or is_picture(p)
+    """Whether the file tools may show or open p: in an images-only folder, only folders (not document bundles)
+    and pictures (images and SVG drawings)."""
+    return not _images_only(p) or (p.is_dir() and not is_bundle(p)) or is_picture(p)
 
 
 def _rel(p):
@@ -530,18 +530,18 @@ def list_dir(
     return f"{_rel(top)}/ ({len(entries)} entries)\n" + "\n".join(lines) + more + hidden + _instructions(top)
 
 
-_pdf_cache = {}  # (path, mtime) -> extracted text, so paging through a PDF extracts it once
+_doc_cache = {}  # (path, mtime) -> extracted text, so paging through a document extracts it once
 
 
-def _pdf_lines(p):
+def _doc_lines(p):
     key = (p, p.stat().st_mtime)
-    if key not in _pdf_cache:
+    if key not in _doc_cache:
         try:
-            _pdf_cache.clear()
-            _pdf_cache[key] = pdf_text(p)[0]
+            _doc_cache.clear()
+            _doc_cache[key] = doc_text(p)[0]
         except ValueError as e:
             raise ToolError(f"{_rel(p)}: {e}") from e
-    return _pdf_cache[key].splitlines(keepends=True)
+    return _doc_cache[key].splitlines(keepends=True)
 
 
 @mcp.tool(structured_output=False, annotations=READS)
@@ -550,18 +550,18 @@ def read_file(
     start_line: int = 1,
     max_lines: Annotated[int, Field(description=f"Default 200, at most {MAX_READ_LINES}")] = 200,
 ) -> str:
-    """Read a text file or a PDF's text with line numbers. Use start_line to page through long files."""
+    """Read a text file or a document's text with line numbers. Use start_line to page through long files."""
     p = _resolve(path)
-    if p.is_dir():
+    if p.is_dir() and not is_bundle(p):
         raise ToolError(f"{_rel(p)} is a folder; use list_dir")
-    if not p.is_file():
+    if not is_bundle(p) and not p.is_file():
         raise ToolError(f"{_rel(p)} isn't a regular file")
     if _is_secret(p.name):
         raise ToolError(f"{_rel(p)} looks like a secrets file; not shown")
     if is_image(p):
         raise ToolError(f"{_rel(p)} is an image; use read_image")
-    if is_pdf(p):
-        lines = _pdf_lines(p)
+    if is_binary_document(p):
+        lines = _doc_lines(p)
     else:
         if p.stat().st_size > 20_000_000:
             raise ToolError(f"{_rel(p)} is {p.stat().st_size / 1e6:.0f} MB; use grep to find the part you need")
