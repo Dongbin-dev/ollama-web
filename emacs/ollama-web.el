@@ -57,7 +57,7 @@
   (interactive)
   (vterm-send-key "<left>" t))
 
-(defconst ollama-web--thought-line "^\\(?:  helper ›\\)?▸ thought for [0-9]+s\\(?: (click to show)\\)?[ \t]*$"
+(defconst ollama-web--thought-line "^\\(?:  helper › \\)?▸ thought for [0-9]+s\\(?: (click to show)\\)?[ \t]*$"
   "How the chat marks a step's thinking, which it doesn't show.
 The whole line, so an answer that quotes one doesn't count.")
 

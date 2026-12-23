@@ -554,6 +554,8 @@ def read_file(
     p = _resolve(path)
     if p.is_dir():
         raise ToolError(f"{_rel(p)} is a folder; use list_dir")
+    if not p.is_file():
+        raise ToolError(f"{_rel(p)} isn't a regular file")
     if _is_secret(p.name):
         raise ToolError(f"{_rel(p)} looks like a secrets file; not shown")
     if is_image(p):
@@ -631,6 +633,8 @@ def _current_text(p):
     """The file's text, or None if it doesn't exist. Refuses files it couldn't write back unchanged."""
     if not p.exists():
         return None
+    if not p.is_file():
+        raise ToolError(f"{_rel(p)} isn't a regular file")
     data = p.read_bytes()
     if b"\0" in data[:8192]:
         raise ToolError(f"{_rel(p)} is a binary file")
@@ -1029,9 +1033,12 @@ async def run_command(
         status = f"exit code {proc.returncode}"
     except (TimeoutError, asyncio.TimeoutError):  # one class since Python 3.11
         _kill_group(proc.pid)
+        await proc.wait()
         status = f"stopped after {limit}s timeout"
     except asyncio.CancelledError:  # the user pressed Ctrl-C, or the client is closing
         _kill_group(proc.pid)
+        with contextlib.suppress(BaseException):
+            await proc.wait()
         raise
     finally:
         RUNNING.discard(proc.pid)

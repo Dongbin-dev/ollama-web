@@ -122,7 +122,7 @@ def run(case, case_path, host=None, chats_dir=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("name", help="a case in tests/replays/NAME.json, or a path to one")
-    ap.add_argument("--think", choices=["on", "off", "low", "medium", "xhigh"], help="override the case's thinking")
+    ap.add_argument("--think", choices=["on", "off", "low", "medium", "high", "xhigh", "max"], help="override the case's thinking")
     ap.add_argument("--model", help="override the case's model (default ollama_web.DEFAULT_MODEL)")
     ap.add_argument("--host", help="Ollama URL (default ollama_web.OLLAMA_HOST)")
     ap.add_argument("--chats", help="a folder of saved chats (default ~/.ollama_web/chats)")

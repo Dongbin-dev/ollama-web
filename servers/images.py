@@ -57,8 +57,14 @@ def find_file(path):
 def _size(sips, path):
     out = subprocess.run([sips, "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
                          capture_output=True, text=True, timeout=30).stdout
-    dims = [int(line.split(":")[1]) for line in out.splitlines() if line.strip().startswith("pixel")]
-    if len(dims) != 2:
+    dims = []
+    for line in out.splitlines():
+        if line.strip().startswith("pixel"):
+            try:
+                dims.append(int(line.split(":", 1)[1]))
+            except ValueError:
+                pass
+    if len(dims) != 2 or min(dims) <= 0:
         raise ValueError(f"{path.name}: not a readable image")
     return dims
 
@@ -134,7 +140,7 @@ def load_image(path, region=None):
     kind = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg"}.get(path.suffix.lower())
     original = path.read_bytes() if kind else b""
     problem = kind and image_problem(original)
-    if problem and kind == "png":  # converting would hide it: the model would see the blank part as real
+    if problem and (kind == "png" or original.startswith(b"\xff\xd8")):  # converting would hide it: the model would see the blank part as real
         raise ValueError(f"{path.name} is damaged: {problem}. Image viewers may still show part of it, "
                          f"but the model can't read it")
     sips = shutil.which("sips")

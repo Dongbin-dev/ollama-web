@@ -322,6 +322,8 @@ class TypeAhead:
                 data = os.read(fd, 4096)
             except OSError:
                 return
+            if not data:
+                return
             with self.lock:
                 for ch in decode(data):
                     if pending:
@@ -637,6 +639,10 @@ class OllamaError(Exception):
 
 class ModelMissing(OllamaError):
     """The model isn't installed (check_model)."""
+
+
+class UnreadableImage(OllamaError):
+    """Ollama couldn't decode an image that couldn't be removed from the chat (e.g. attached in the user's message)."""
 
 
 class OllamaUnreachable(OllamaError):
@@ -1108,12 +1114,14 @@ class MarkdownPrinter:
         cols = shutil.get_terminal_size().columns
         has_header = len(rows) >= 2 and TABLE_SEPARATOR.fullmatch(rows[1])
         body = [table_cells(r) for i, r in enumerate(rows) if not (has_header and i == 1)]
-        cells = [[inline_markdown(c, self.links) for c in r] for r in body]
+        links = list(self.links)  # only kept if the table is drawn; raw fallback prints URLs inline
+        cells = [[inline_markdown(c, links) for c in r] for r in body]
         n = max(map(len, cells))
         widths = [max(wcswidth(ANSI.sub("", r[i])) if i < len(r) else 0 for r in cells) for i in range(n)]
         if not has_header or min(widths) < 0 or sum(widths) + 3 * n > cols:
             sys.stdout.write("\n".join(rows) + "\n")  # not a real table, or too wide: leave it as written
             return
+        self.links[:] = links
         pad = lambda text, w: text + " " * (w - wcswidth(ANSI.sub("", text)))
         for i, row in enumerate(cells):
             row = row + [""] * (n - len(row))
@@ -1669,6 +1677,27 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
         # In the order the model asked for them, so e.g. ask_helper reads a file after the edit_file before it:
         # local tools (ollama-web's own, e.g. update_plan) run here, and the MCP hub runs each stretch of the
         # others (read-only ones at the same time).
+        def record(name, args, text, images):
+            nonlocal changed
+            # An image the model already has (e.g. attached by the user) costs ~500+ tokens to re-read.
+            seen = {img for m in messages for img in m.get("images", ())}
+            new_images = [img for img in images if img not in seen]
+            if images and not new_images:
+                text = "[Identical image already in this conversation; see above.]"
+            # A folder's instructions, once per chat. (Web pages could fake one, so they don't count as having it.)
+            text = cap_result(instruction_files.drop_known(text, [m for m in messages if m["role"] == "system" or (
+                m["role"] == "tool" and m.get("tool_name") not in hub.outside_reads)]))
+            message = {"role": "tool", "tool_name": name, "content": text if images else dedupe_result(messages, text)}
+            if new_images:
+                message["images"] = new_images
+            messages.append(message)
+            # Web content, which could be steering the model: --yes pauses. Also a page a command fetched (curl).
+            if name in hub.outside_reads or name in hub.open_world and FETCHES.search(json.dumps(args)):
+                hub.web_seen = True
+            if name in hub.local_changes and not text.startswith("Error"):  # a real change, not a declined one
+                changed = True
+            return message
+
         stretch = []
         try:
             for i in [*(i for i in range(len(calls)) if i not in results), None]:
@@ -1696,31 +1725,14 @@ def answer(hub, cfg, messages, verbose, markdown=False, context_limit=None, tool
         except BaseException:
             # The calls that ran stay in the chat with their results, and the others say they were stopped, so on
             # "continue" the model knows (Chat._answer keeps a turn up to its last tool result).
-            for i, (name, _) in enumerate(calls):
-                messages.append({"role": "tool", "tool_name": name,
-                                 "content": results[i][0] if i in results else STOPPED_CALL})
+            for i, (name, args) in enumerate(calls):
+                if i in results:
+                    record(name, args, *results[i])
+                else:
+                    messages.append({"role": "tool", "tool_name": name, "content": STOPPED_CALL})
+            task.update(used=used + len(results), changed=changed)
             raise
-        added = 0
-        for i, (name, args) in enumerate(calls):
-            text, images = results[i]
-            # An image the model already has (e.g. attached by the user) costs ~500+ tokens to re-read.
-            seen = {img for m in messages for img in m.get("images", ())}
-            new_images = [img for img in images if img not in seen]
-            if images and not new_images:
-                text = "[Identical image already in this conversation; see above.]"
-            # A folder's instructions, once per chat. (Web pages could fake one, so they don't count as having it.)
-            text = cap_result(instruction_files.drop_known(text, [m for m in messages if m["role"] == "system" or (
-                m["role"] == "tool" and m.get("tool_name") not in hub.outside_reads)]))
-            message = {"role": "tool", "tool_name": name, "content": text if images else dedupe_result(messages, text)}
-            if new_images:
-                message["images"] = new_images
-            messages.append(message)
-            # Web content, which could be steering the model: --yes pauses. Also a page a command fetched (curl).
-            if name in hub.outside_reads or name in hub.open_world and FETCHES.search(json.dumps(args)):
-                hub.web_seen = True
-            if name in hub.local_changes and not text.startswith("Error"):  # a real change, not a declined one
-                changed = True
-            added += rough_tokens(message)
+        added = sum(rough_tokens(record(name, args, *results[i])) for i, (name, args) in enumerate(calls))
         room = OVERFLOW_AT * context_limit - stats["estimated_tokens"] if context_limit else None
         if room is not None and added > room:
             cut = 0  # the longest first, as many as it takes
@@ -2234,7 +2246,7 @@ class Chat:
         self.speaker = voice.Speaker(voice.TTS(DATA_DIR / "voice" / "tts"), load_settings().get("speak_voices"))
         self.heard = False  # the last /voice (or F5) heard words
         self._warming, self._notes = [], []
-        self._warm_lock, self._warm_at, self._warm_soon = threading.Lock(), 0, False  # see _warm_up_soon
+        self._warm_cond, self._warm_at, self._warm_soon, self._warm_snapshot = threading.Condition(), 0, False, []
         self.thoughts = []  # the last answer's thinking: (text, seconds) a step, for Ctrl-O
         self.delivered = []  # (text, message) the user queued and this answer handed the model (TypeAhead)
         self._configure(opts.model, capabilities, THINK_LEVELS[opts.think])
@@ -2352,19 +2364,19 @@ class Chat:
             stats = answer(self.hub, cfg, messages, self.opts.verbose, self.markdown, context_limit,
                           think_first=self.auto_think, think_at_checks=self.auto_think,
                           prefix="  helper ›", max_tools=HELPER_MAX_TOOLS, on_thought=self._thought)
+            n = stats.get("tool_calls", 0)
+            why = ("your context is full" if stats.get("stopped_for_context") else
+                   "you have used all your tool calls" if stats.get("stopped_for_tools") else None)
+            if why:  # an empty answer would lose everything it read
+                print(f"{DIM}  helper ›[asked to answer from what it read]{RESET}")
+                messages.append({"role": "user", "content": HELPER_WRAP_UP.format(why=why)})
+                stats = answer(self.hub, cfg, messages, self.opts.verbose, self.markdown, context_limit, tools_off=True,
+                              prefix="  helper ›", on_thought=self._thought)
         except OllamaError as e:
             if "image" not in str(e).lower():  # the model failed: so would the main chat's next step
                 raise
             # A picture the helper read that Ollama can't decode: the main chat's own pictures are fine.
             return f"Error: the helper stopped: Ollama couldn't read a picture it opened ({e})."
-        n = stats.get("tool_calls", 0)
-        why = ("your context is full" if stats.get("stopped_for_context") else
-               "you have used all your tool calls" if stats.get("stopped_for_tools") else None)
-        if why:  # an empty answer would lose everything it read
-            print(f"{DIM}  helper ›[asked to answer from what it read]{RESET}")
-            messages.append({"role": "user", "content": HELPER_WRAP_UP.format(why=why)})
-            stats = answer(self.hub, cfg, messages, self.opts.verbose, self.markdown, context_limit, tools_off=True,
-                          prefix="  helper ›", on_thought=self._thought)
         text = cut_middle(stats.get("answer", "").strip() or "(it stopped without an answer)", HELPER_ANSWER_CHARS)
         print(f"{DIM}[helper read {n} tool{'s' if n != 1 else ''}, {stats.get('estimated_tokens', 0)} tokens]{RESET}")
         return f"Helper's answer (after {n} tool calls):\n{text}"
@@ -2379,22 +2391,27 @@ class Chat:
     def _warm_up_soon(self, delay=1.0):
         """Warm up once Shift+←/→ have stopped for a moment: a level can change the prompt start, so each
         level pressed through would re-read the chat. Requests wait for it, as for warm_up."""
-        with self._warm_lock:
+        with self._warm_cond:
             self._warm_at = time.monotonic() + delay
+            self._warm_snapshot = list(self.messages)  # before a prompt sent during delay appends to self.messages
+            self._warm_cond.notify()
             if self._warm_soon:
                 return  # the running one picks up the new time (and level)
             self._warm_soon = True
 
         def run():
             while True:
-                with self._warm_lock:
+                with self._warm_cond:
+                    while self._warm_at > time.monotonic():
+                        self._warm_cond.wait(self._warm_at - time.monotonic())
                     due = self._warm_at
-                if due > time.monotonic():
-                    time.sleep(due - time.monotonic())
-                    continue
-                self._notes.append(warm_up(dataclasses.replace(self.cfg), list(self.messages)))
-                with self._warm_lock:
-                    if self._warm_at == due:  # no key since it started
+                    if due == 0:  # cancelled: a request started before the delay was up
+                        self._warm_soon = False
+                        return
+                    conversation, cfg = self._warm_snapshot, dataclasses.replace(self.cfg)
+                self._notes.append(warm_up(cfg, conversation))
+                with self._warm_cond:
+                    if self._warm_at in (due, 0):  # no key since it started (or cancelled)
                         self._warm_soon = False
                         return
 
@@ -2403,11 +2420,16 @@ class Chat:
         self._warming.append(thread)
 
     def _wait_for_warm_up(self):
+        with self._warm_cond:
+            if self._warm_soon:
+                self._warm_at = 0  # cancel a pending debounced warm-up: this request sends the chat itself
+                self._warm_cond.notify()
         # Requests wait for it, so they don't race it for the model. Loading the model and pre-reading a resumed
         # chat can take minutes (a 34k-token pre-read took 4m44s), so the wait shows instead of looking like a hang.
         with Waiting(self.markdown and any(t.is_alive() for t in self._warming), "reading the chat"):
             while self._warming:
-                self._warming.pop(0).join()
+                self._warming[0].join()
+                self._warming.pop(0)  # after join, so Ctrl-C doesn't lose track of a still-running warm-up
         while self.opts.verbose and self._notes:
             print(f"{DIM}[{self._notes.pop(0)}]{RESET}")
 
@@ -2473,8 +2495,8 @@ class Chat:
                 del self.messages[ran[-1] + 1 if ran else turn_start:]
             # A queued message cut off with the rest goes back to the queue, so the prompt offers it again.
             TYPING.put_back([text for text, sent in self.delivered if not any(m is sent for m in self.messages)])
-            dropped = isinstance(e, OllamaError) and "image" in str(e).lower() and \
-                drop_unreadable_images(self.messages, turn_start)
+            image_error = isinstance(e, OllamaError) and "image" in str(e).lower()
+            dropped = image_error and drop_unreadable_images(self.messages, turn_start)
             if dropped:
                 print(f"{DIM}[removed {dropped} image{'s' if dropped > 1 else ''} Ollama couldn't read from the chat, "
                       f"so it can go on]{RESET}")
@@ -2482,6 +2504,8 @@ class Chat:
             self.tokens += sum(rough_tokens(m) for m in self.messages[turn_start:])
             if len(self.messages) > turn_start or dropped:
                 self.save()
+            if image_error and not dropped and (message.get("images") or any(m.get("images") for m in self.messages)):
+                raise UnreadableImage(str(e)) from None
             raise
         self.partial = False
         self.tokens = stats["estimated_tokens"]
@@ -2526,7 +2550,7 @@ class Chat:
         """Continue a saved chat, with the current model and thinking level."""
         self.messages[1:] = data["messages"]
         self.path, self.title, self.tokens = path, data.get("title", ""), data.get("tokens", 0)
-        self.partial, self.pending_notes, self.unsaved = False, [], self.private
+        self.partial, self.pending_notes, self.unsaved, self.thoughts = False, [], self.private, []
         self.plan = data.get("plan", [])  # a plan survives compaction and resume; old chats have none
         self.end_claude()  # another chat's Claude Code conversation
         self.claude_session = data.get("claude_session")
@@ -2869,7 +2893,9 @@ class Chat:
               f"${result.cost_usd:.2f}{problem}]{RESET}\n")
         asked = f"{CLAUDE_ASKED}{task}]"
         self.title = self.title or asked  # before the chat is saved
-        self.messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": result.answer}]
+        added = [{"role": "user", "content": asked}, {"role": "assistant", "content": result.answer}]
+        self.messages += added
+        self.tokens += sum(rough_tokens(m) for m in added)
         self.save()
         return None
 
@@ -3092,7 +3118,7 @@ class Chat:
             self.path, self.title, self.tokens, self.partial = None, "", 0, False
             self.hub.web_seen, self.unsaved, self.claude_session = False, self.private, None
             self.end_claude()
-            self.plan, self.copies, self.pending_notes, self.task = [], [], [], {}
+            self.plan, self.copies, self.pending_notes, self.task, self.thoughts = [], [], [], {}, []
             self.warm_up()
         elif cmd == "/tools":
             for name, (server, _) in self.hub.routes.items():
@@ -3161,15 +3187,12 @@ def _shorten_result(text):
     it is cut. Returns text unchanged when it is short or cutting wouldn't make it shorter."""
     if len(text) <= SHORTEN_OVER:
         return text
-    blocks = list(instruction_files.BLOCK.finditer(text))
-    if blocks:
-        head = text[:blocks[0].start()]
-        tail = text[blocks[-1].end():]
-        kept = "".join(b.group(0) for b in blocks)
-        start, end = head[:SHORTEN_KEEP], tail[-SHORTEN_KEEP_TAIL:]
-    else:
-        start, end, kept = text[:SHORTEN_KEEP], text[-SHORTEN_KEEP_TAIL:], ""
-    cut = len(text) - len(start) - len(end) - len(kept)
+    kept = "".join(m.group(0) for m in instruction_files.BLOCK.finditer(text))
+    body = instruction_files.BLOCK.sub("", text) if kept else text
+    if len(body) <= SHORTEN_KEEP + SHORTEN_KEEP_TAIL:
+        return text
+    start, end = body[:SHORTEN_KEEP], body[-SHORTEN_KEEP_TAIL:]
+    cut = len(body) - len(start) - len(end)
     short = f"{start}\n[... {cut} characters cut to save room; run the tool again if you need them]\n{end}{kept}"
     return short if len(short) < len(text) else text
 
@@ -3222,7 +3245,7 @@ def after_answer(session, stats=None, ask=None):
             text = {"compacted": AUTO_CONTINUE, "shortened": AUTO_CONTINUE_SHORTENED}.get(mode, CONTINUE)
             ask = lambda text=text: session.ask(text, continuing=True)
             session.continuing = True  # if it fails, "continue" goes on (↑ would send the task's first message again)
-        except ModelMissing:
+        except (ModelMissing, UnreadableImage):
             raise
         except Exception as e:  # not KeyboardInterrupt: Ctrl-C stops, here as anywhere
             if not keep_going:

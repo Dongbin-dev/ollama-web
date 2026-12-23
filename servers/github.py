@@ -61,6 +61,11 @@ def when(stamp):
     return (stamp or "")[:10]
 
 
+def login(item):
+    """GitHub login for a PR, review or comment (deleted accounts have author: null)."""
+    return (item.get("author") or {}).get("login") or "ghost"
+
+
 @mcp.tool(structured_output=False, annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
 def github(
     action: Annotated[Literal["list", "view", "diff", "checks"], Field(
@@ -92,7 +97,7 @@ def github(
     pr = json.loads(gh("pr", "view", str(number), *where, "--json", fields))
     lines = [
         f"#{pr['number']} {pr['title']}",
-        f"{pr['state'].lower()}{' (draft)' if pr.get('isDraft') else ''} · by {pr['author']['login']} · created "
+        f"{pr['state'].lower()}{' (draft)' if pr.get('isDraft') else ''} · by {login(pr)} · created "
         f"{when(pr['createdAt'])}{' · merged ' + when(pr['mergedAt']) if pr.get('mergedAt') else ''} · "
         f"{pr['headRefName']} → {pr['baseRefName']} · +{pr['additions']}/-{pr['deletions']} in {pr['changedFiles']} files"
         f"{' · review: ' + pr['reviewDecision'].lower() if pr.get('reviewDecision') else ''}",
@@ -106,9 +111,9 @@ def github(
         lines += ["", "Files:"] + [f"  {f['path']} (+{f['additions']}/-{f['deletions']})" for f in files[:50]]
         if len(files) > 50:
             lines.append(f"  ... and {len(files) - 50} more")
-    talk = [(r.get("submittedAt"), r["author"]["login"], f"review ({r['state'].lower()})", r.get("body") or "")
+    talk = [(r.get("submittedAt"), login(r), f"review ({r['state'].lower()})", r.get("body") or "")
             for r in pr.get("reviews") or []] + \
-           [(c.get("createdAt"), c["author"]["login"], "comment", c.get("body") or "") for c in pr.get("comments") or []]
+           [(c.get("createdAt"), login(c), "comment", c.get("body") or "") for c in pr.get("comments") or []]
     talk = [t for t in talk if t[3].strip() or t[2] != "comment"]
     if talk:
         lines += ["", "Reviews and comments:"]
@@ -144,7 +149,7 @@ def list_prs(repo, state, author, search, limit):
     for pr in prs:
         where = pr.get("repository", {}).get("nameWithOwner", repo)
         draft = " (draft)" if pr.get("isDraft") else ""
-        out.append(f"{where}#{pr['number']} [{pr['state'].lower()}{draft}] {pr['title']} · {pr['author']['login']} · "
+        out.append(f"{where}#{pr['number']} [{pr['state'].lower()}{draft}] {pr['title']} · {login(pr)} · "
                    f"updated {when(pr.get('updatedAt'))}")
     return "\n".join(out)
 

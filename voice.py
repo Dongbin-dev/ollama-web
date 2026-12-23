@@ -19,6 +19,7 @@ OLLAMA_WEB_WHISPER_MODEL names the Whisper model file to use (e.g. the 78 MB tin
 
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -125,7 +126,7 @@ def fetch(url, path, size, sha256, what):
         if done != size or digest.hexdigest() != sha256:
             raise VoiceError(f"the {what} download was damaged ({done:,} bytes); try again")
         part.rename(path)
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         raise VoiceError(f"couldn't download the {what}: {e}") from None
     finally:
         print("\r\033[K", end="")
@@ -288,7 +289,10 @@ class Voice:
             if last_key and time.monotonic() - last_key > released_after:
                 break  # let go (its repeats stopped), or tapped again
             if select.select([fd], [], [], 0.1)[0]:
-                keys += os.read(fd, 64)
+                data = os.read(fd, 64)
+                if not data:
+                    break
+                keys += data
                 if not state.startswith("recording"):
                     keys = b""  # keys pressed before it records don't end it
                     continue
@@ -593,7 +597,8 @@ class TTS:
                     late, line = False, ""
                 if line:
                     break
-                self._stop(proc)
+                self._proc = None
+                self._stop(proc, wait=0 if late else 5)
                 if attempt == 2 or proc.returncode != 0:  # 0: it ended for being idle
                     raise VoiceError(f"the voice helper {'took too long' if late else 'ended'}{self._last_log()}")
         try:
@@ -624,21 +629,31 @@ class TTS:
         return f": {lines[-1][-300:]}" if lines else ""
 
     @staticmethod
-    def _stop(proc):
+    def _stop(proc, wait=0):
+        if wait and proc.poll() is None:
+            try:
+                proc.wait(timeout=wait)
+            except subprocess.TimeoutExpired:
+                pass
         if proc.poll() is None:
             proc.kill()
         proc.wait()
+        for f in (proc.stdin, proc.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
 
     def close(self):
         """End the helper now (it frees its memory)."""
         with self._lock:
             proc, self._proc = self._proc, None
             if proc:
-                proc.stdin.close()  # its end of input: it ends by itself
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self._stop(proc)
+                    proc.stdin.close()  # its end of input: it ends by itself
+                except OSError:
+                    pass
+                self._stop(proc, wait=5)
 
 
 def file_sha256(path):

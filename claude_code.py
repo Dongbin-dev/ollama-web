@@ -108,8 +108,13 @@ class Conversation:
             args += ["--append-system-prompt", rules]
         env = {k: v for k, v in os.environ.items() if k not in CLAUDE_SESSION_ENV}
         self.errors = tempfile.TemporaryFile("w+")  # not a pipe: a full stderr pipe would stall Claude Code
-        self.proc = subprocess.Popen(args, cwd=self.cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.errors, text=True, errors="replace", start_new_session=True)
+        try:
+            self.proc = subprocess.Popen(args, cwd=self.cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=self.errors, text=True, errors="replace", start_new_session=True)
+        except OSError as e:
+            self.errors.close()
+            self.errors = None
+            raise ClaudeCodeError(f"couldn't start Claude Code: {e}") from None
         self.rules, self.cost = rules, 0.0
 
     def ask(self, task, rules="", on_step=None, on_text=None, on_thinking=None):
@@ -172,16 +177,23 @@ class Conversation:
         runs (its process group), e.g. on Ctrl-C."""
         proc, errors, self.proc, self.errors = self.proc, self.errors, None, None
         if proc:
-            if stop and proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                proc.wait()
             for f in (proc.stdin, proc.stdout):
                 try:
                     f.close()
                 except OSError:  # e.g. BrokenPipeError: it had ended
                     pass
+            if stop and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
         if errors:
             errors.close()

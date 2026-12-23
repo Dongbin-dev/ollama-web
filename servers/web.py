@@ -360,7 +360,7 @@ def web_search(query: str, max_results: int = 5) -> str:
     if OLLAMA_API_KEY:
         try:
             results = ollama_search(query, max_results)
-        except (OSError, ValueError, KeyError, TypeError) as e:  # bad key, outage, ...: fall back
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:  # bad key, outage, ...: fall back
             print(f"Ollama web search failed, using DuckDuckGo: {e}", file=sys.stderr)
     if not results:  # also when Ollama's search found nothing
         results = free_search(query, max_results)

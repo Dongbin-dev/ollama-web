@@ -1858,7 +1858,8 @@ EMACS_THOUGHTS = r"""
           (click (lambda (pos) (ollama-web-click (list 'mouse-1 (list win pos '(0 . 0) 0))))))
       (princ (format "KEPT %S\n" ollama-web--thoughts))
       (princ (format "MARKED %S\n" (and (string-match-p "ENV=1" (buffer-string)) t)))
-      (princ (format "AT %S %S %S\n" (ollama-web--thought-at (funcall line 2))
+      (princ (format "AT %S %S %S %S\n" (ollama-web--thought-at (funcall line 2))
+                     (ollama-web--thought-at (funcall line 4))
                      (ollama-web--thought-at (funcall line 3)) (ollama-web--thought-at (point-min))))
       (funcall click (funcall line 2))
       (princ (format "SHOWN %S %S\n" (with-current-buffer "*ollama-web thinking*" (buffer-substring-no-properties 1 (point-max)))
@@ -1879,8 +1880,11 @@ def emacs_click_shows_a_thought():
         return
     d = fresh_dir("emacs-thoughts")
     marks = "".join(f"\\x1b]51;Eollama-web-thought {base64.b64encode(text.encode()).decode()}\\x1b\\\\"
-                    f"▸ thought for {n}s (click to show)\\n{after}\\n"
-                    for text, n, after in (("FIRST thought\nof two lines", 2, "an answer"), ("SECOND thought", 3, "DONE")))
+                    f"{prefix}▸ thought for {n}s (click to show)\\n{after}\\n"
+                    for text, prefix, n, after in (
+                        ("FIRST thought\nof two lines", "", 2, "an answer"),
+                        ("HELPER thought", "  helper › ", 4, "  helper ›[list_dir]"),
+                        ("SECOND thought", "", 3, "DONE")))
     (d / "thoughts.py").write_text("import os, sys, time\n"
                                    "sys.stdout.write('hello ENV=' + os.environ.get('OLLAMA_WEB_EMACS', '') + '\\n')\n"
                                    f"sys.stdout.write('{marks}')\nsys.stdout.flush()\ntime.sleep(20)\n")
@@ -1889,10 +1893,11 @@ def emacs_click_shows_a_thought():
     res = subprocess.run([emacs, "-Q", "--batch", "--eval", setup, "--eval", f"(progn {EMACS_THOUGHTS})"],
                          capture_output=True, text=True, timeout=60, env={**env, "INSIDE_EMACS": ""})
     out = res.stdout + res.stderr
-    check('KEPT ("SECOND thought" "FIRST thought\nof two lines")' in out,
+    check('KEPT ("SECOND thought" "HELPER thought" "FIRST thought\nof two lines")' in out,
           f"the chat's buffer keeps what the chat hands it, newest first: {out[-600:]}")
     check("MARKED t" in out, f"M-x ollama-web tells the chat it is in its buffer (OLLAMA_WEB_EMACS=1): {out[-600:]}")
-    check('AT "FIRST thought\nof two lines" "SECOND thought" nil' in out, f"each line finds its own: {out[-600:]}")
+    check('AT "FIRST thought\nof two lines" "HELPER thought" "SECOND thought" nil' in out,
+          f"each line (including helper lines) finds its own: {out[-600:]}")
     check('SHOWN "FIRST thought\nof two lines" shadow' in out, f"a click shows it, in grey: {out[-600:]}")
     check('SELECTED "*ollama-web thinking*"' in out, f"it gets the cursor, so q closes it: {out[-600:]}")
     check('ELSEWHERE "*ollama-web*"' in out, f"a click elsewhere is a plain click: {out[-600:]}")
@@ -3290,6 +3295,279 @@ def speak_reads_answers_aloud():
             "--config", str(no_servers(data)), env=voice_env(VOICE["sentence"]))
     text = said.read_text()
     check(text.count("SAY") == 1 and text.endswith("END\nSTOPPED\n"), f"Option+V stops the answer being read: {text}")
+
+
+@test
+def full_review_fixes():
+    # Regression checks for issues found in the full code review (2026-12-23).
+    import http.client, threading, types
+    import claude_code, github, images, ollama_web as o, voice, web
+
+    # 1. User-attached unreadable image stops after_answer instead of retrying forever.
+    fake_hub = types.SimpleNamespace(tools=[], routes={}, outside_reads=set(), open_world=set(),
+                                     local_changes=set(), instructions=[], web_seen=False)
+    opts = types.SimpleNamespace(model="fake", think="off", keepalive="30m", context=4096, compact_at=4096,
+                                 plain=True, private=True, verbose=False, notify_after=0)
+    orig = (o.think_levels, o.answer, o.RETRY_WAITS)
+    o.think_levels, o.RETRY_WAITS = (lambda m: (["low", "high"], "high")), (0.01,)
+    try:
+        ch = o.Chat(fake_hub, opts, ["completion", "vision", "thinking"])
+        attempts = []
+        o.answer = lambda *a, **kw: attempts.append(1) or (_ for _ in ()).throw(o.OllamaError("decode image: bad"))
+        try:
+            o.after_answer(ch, ask=lambda: ch._answer({"role": "user", "content": "look", "images": ["AAAA"]}))
+            check(False, "UnreadableImage should stop after_answer")
+        except o.UnreadableImage:
+            pass
+        check(len(attempts) == 1, f"no retry loop on user-attached unreadable image: {len(attempts)}")
+    finally:
+        o.think_levels, o.answer, o.RETRY_WAITS = orig
+
+    # 2. Interrupting a multi-call turn with web content still sets web_seen, caps results and records edits.
+    def partial_hub(calls, done=None):
+        done.append(("W" * 30000, []))
+        done.append(("Updated a.py", []))
+        raise KeyboardInterrupt
+
+    hub = types.SimpleNamespace(local_changes={"edit_file"}, outside_reads={"web_fetch"}, open_world=set(),
+                                web_seen=False, call_tools=partial_hub)
+    task = {"explained": True}
+    try:
+        run_answer([[("web_fetch", {"url": "https://x"}), ("edit_file", {"path": "a.py"}), ("run_command", {})]],
+                   hub, task=task)
+        check(False, "Ctrl-C propagates")
+    except KeyboardInterrupt as e:
+        tool_msgs = [m["content"] for m in e.messages if m["role"] == "tool"]
+        check(hub.web_seen, "web_seen set even when a later call in the turn is interrupted")
+        check(len(tool_msgs[0]) < o.MAX_TOOL_RESULT_CHARS + 100 and "truncated" in tool_msgs[0],
+              f"partial result is capped: {len(tool_msgs[0])}")
+        check(task.get("changed") is True and task.get("used") == 2 and tool_msgs[2] == o.STOPPED_CALL,
+              f"task tracks finished edits and calls: {task}")
+
+    # 3. _shorten_result preserves the tail when an instruction block is at the end.
+    block = "\n\n[Instructions in ~/code/p/OLLAMA.md, for work in ~/code/p:]\nrule\n[end of ~/code/p/OLLAMA.md]"
+    short = o._shorten_result("HEAD " + "x" * 2000 + " TAIL_ERROR" + block)
+    check("HEAD " in short and "TAIL_ERROR" in short and short.endswith(block), f"tail kept: {short!r}")
+
+    # 4. Warm-up races: _warm_up_soon cancels when _answer starts within delay, and Ctrl-C keeps thread in _warming.
+    warmed = []
+    orig = (o.think_levels, o.warm_up, o.answer)
+    o.think_levels = lambda m: (["low", "high"], "high")
+    o.warm_up = lambda c, conv: warmed.append([m["content"] for m in conv[1:]]) or "ok"
+    o.answer = lambda *a, **kw: {"estimated_tokens": 10}
+    try:
+        ch = o.Chat(fake_hub, opts, ["completion", "thinking"])
+        ch._warm_up_soon(delay=0.5)
+        t0 = time.monotonic()
+        ch._answer({"role": "user", "content": "NEW_MSG"})
+        check(not warmed and time.monotonic() - t0 < 0.3, f"pending debounced warm-up cancelled at once: {warmed}")
+        class InterruptedThread:
+            def is_alive(self): return True
+            def join(self): raise KeyboardInterrupt
+        ch._warming = [InterruptedThread()]
+        try:
+            ch._wait_for_warm_up()
+            check(False, "Ctrl-C propagates")
+        except KeyboardInterrupt:
+            pass
+        check(len(ch._warming) == 1, "interrupted _wait_for_warm_up keeps the running thread")
+    finally:
+        o.think_levels, o.warm_up, o.answer = orig
+
+    # 5. Chat.ask_claude updates self.tokens; /clear and Chat.load clear self.thoughts.
+    orig_tl = o.think_levels
+    o.think_levels = lambda m: (None, None)
+    try:
+        ch = o.Chat(fake_hub, opts, ["completion"])
+        ch.thoughts = [("old", 2)]
+        fake_conv = types.SimpleNamespace(
+            cwd=str(TMP), running=True, session_id="s1",
+            ask=lambda task, rules, step, text, th: claude_code.ClaudeResult("A" * 900, "s1", 1, 0.1, 0.01, False),
+            close=lambda stop=False: None)
+        ch._claude = lambda: fake_conv
+        with contextlib.redirect_stdout(io.StringIO()):
+            ch.ask_claude("do thing")
+        check(ch.tokens >= 300, f"ask_claude counts tokens: {ch.tokens}")
+        ch.thoughts = [("t", 1)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            ch.command("/clear", "")
+        check(ch.thoughts == [], "/clear clears self.thoughts")
+        ch.thoughts = [("t", 1)]
+        saved = fresh_dir("load-thoughts") / "chat.json"
+        saved.write_text("{}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            ch.load(saved, {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]})
+        check(ch.thoughts == [], "Chat.load clears self.thoughts")
+    finally:
+        o.think_levels = orig_tl
+
+    # 6. ask_helper wrap-up catches image-decode OllamaError.
+    calls_n = [0]
+    def helper_answer(*a, **kw):
+        calls_n[0] += 1
+        if calls_n[0] == 1:
+            return {"stopped_for_tools": True, "tool_calls": 40, "estimated_tokens": 5000}
+        raise o.OllamaError("decode image: bad")
+    orig_ans = o.answer
+    o.answer = helper_answer
+    try:
+        stub = types.SimpleNamespace(
+            hub=types.SimpleNamespace(tools=[], read_only={}, outside_reads=set()),
+            cfg=o.ModelConfig("fake", [], False, True, "30m", 65536), loaded_context=None, markdown=False,
+            auto_think=False, opts=types.SimpleNamespace(verbose=False), _system=lambda: "S",
+            _wait_for_warm_up=lambda: None, _thought=lambda t, s: None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = o.Chat.ask_helper(stub, "CHECK")
+        check(res.startswith("Error: the helper stopped: Ollama couldn't read a picture"), f"wrap-up caught: {res}")
+    finally:
+        o.answer = orig_ans
+
+    # 7. MarkdownPrinter._flush_table doesn't leak links on raw fallback.
+    old_out, old_size = sys.stdout, shutil.get_terminal_size
+    sys.stdout, shutil.get_terminal_size = io.StringIO(), lambda fallback=None: os.terminal_size((30, 24))
+    try:
+        printer = o.MarkdownPrinter(True)
+        printer.write("| A | B |\n|---|---|\n| very wide column text here | [docs](https://example.com/a) |\nSee [b](https://example.com/b)\n")
+        printer.finish()
+        out = sys.stdout.getvalue()
+    finally:
+        sys.stdout, shutil.get_terminal_size = old_out, old_size
+    check("https://example.com/a" not in out.split("Links:")[-1] and "[1]" in out and "[2]" not in out,
+          f"fallback table doesn't pollute Links: {out!r}")
+
+    # 8. TypeAhead._read exits cleanly on stdin EOF.
+    r_fd, w_fd = os.pipe()
+    os.close(w_fd)
+    ta = o.TypeAhead()
+    t = threading.Thread(target=ta._read, args=(r_fd,), daemon=True)
+    t.start()
+    t.join(timeout=2)
+    os.close(r_fd)
+    check(not t.is_alive(), "TypeAhead._read returns on EOF instead of spinning")
+
+    # 9. TTS.make waits for a clean idle exit (closing replies before teardown ends) instead of SIGKILLing it.
+    tts_dir = fresh_dir("tts-idle")
+    fake_py = tts_dir / "venv" / "bin" / "python"
+    fake_py.parent.mkdir(parents=True)
+    fake_py.write_text(f"""#!{PYTHON}
+import json, os, sys, time
+replies = os.fdopen(os.dup(1), "w")
+os.dup2(2, 1)
+r = json.loads(sys.stdin.readline())
+open(r["out"], "w").write("ok")
+replies.write(json.dumps({{"made": True}}) + "\\n")
+replies.flush()
+replies.close()
+time.sleep(0.2)
+sys.exit(0)
+""")
+    fake_py.chmod(0o755)
+    tts = voice.TTS(tts_dir)
+    try:
+        check(tts.make("af_heart", "one", tts_dir / "1.wav") is True, "first piece")
+        time.sleep(0.05)  # replies closed, helper still finishing exit 0
+        check(tts.make("af_heart", "two", tts_dir / "2.wav") is True, "idle-exiting helper restarts cleanly")
+    finally:
+        tts.close()
+
+    # 10. servers/github.py handles deleted GitHub accounts (author: null).
+    gh_dir = fresh_dir("gh-ghost")
+    fake_gh = gh_dir / "gh"
+    fake_gh.write_text('''#!/bin/sh
+case "$1 $2" in
+  "pr list") echo '[{"number": 1, "title": "Old", "author": null, "state": "MERGED", "isDraft": false, "updatedAt": "2020-01-01T00:00:00Z", "url": "u"}]' ;;
+  "pr view") echo '{"number": 1, "title": "Old", "author": null, "state": "MERGED", "isDraft": false, "url": "u", "createdAt": "2020-01-01T00:00:00Z", "mergedAt": "2020-01-02T00:00:00Z", "baseRefName": "main", "headRefName": "x", "additions": 1, "deletions": 0, "changedFiles": 1, "reviewDecision": "", "labels": [], "body": "b", "reviews": [{"author": null, "state": "APPROVED", "body": "ok", "submittedAt": "2020-01-01T00:00:00Z"}], "comments": [{"author": null, "body": "hi", "createdAt": "2020-01-01T00:00:00Z"}], "files": []}' ;;
+esac
+''')
+    fake_gh.chmod(0o755)
+    orig_gh, github.GH = github.GH, str(fake_gh)
+    try:
+        check("ghost" in github.github("list", "o/r") and "by ghost" in github.github("view", "o/r", number=1),
+              "null author renders as ghost")
+    finally:
+        github.GH = orig_gh
+
+    # 11. claude_code.Conversation.close reaps on stop=False and SIGKILLs processes ignoring SIGTERM.
+    conv = claude_code.Conversation(str(TMP))
+    p1 = subprocess.Popen([PYTHON, "-c", "import sys; sys.stdin.read()"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    conv.proc = p1
+    conv.close(stop=False)
+    check(p1.returncode == 0, f"close(stop=False) reaps exited process: {p1.returncode}")
+    p2 = subprocess.Popen([PYTHON, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('r', flush=True); time.sleep(60)"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    p2.stdout.readline()  # wait until SIG_IGN is installed
+    conv.proc = p2
+    conv.close(stop=True)
+    check(p2.returncode == -signal.SIGKILL, f"close(stop=True) falls back to SIGKILL: {p2.returncode}")
+
+    # 12. servers/code.py refuses FIFOs in read_file/_current_text, and run_command reaps timed-out child.
+    root = fresh_dir("fifo-root")
+    os.mkfifo(root / "pipe")
+    c = code_server(root)
+    for fn in (lambda: c.read_file("pipe"), lambda: c._plan_edit("pipe", "a", "b")):
+        try:
+            fn()
+            check(False, "FIFO must be refused")
+        except c.ToolError as e:
+            check("regular file" in str(e), str(e))
+    hub_data = fresh_dir("timeout-reap")
+    hub2 = o.McpHub(mcp_config(hub_data), auto_approve=True)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            (out_txt, _), = hub2.call_tools([("run_command", {"command": "sleep 10", "timeout": 1})])
+        check("stopped after 1s timeout" in out_txt, out_txt)
+    finally:
+        hub2.close()
+
+    # 13. servers/images.py: clean error on corrupt JPEG and rejects truncated JPEG past SOF.
+    img_dir = fresh_dir("bad-jpg")
+    garbage = img_dir / "garbage.jpg"
+    garbage.write_text("<html>not a jpg</html>")
+    try:
+        images.load_image(garbage)
+        check(False, "garbage jpg refused")
+    except ValueError as e:
+        check("not a readable image" in str(e), f"clean error instead of int() failure: {e}")
+    if shutil.which("sips"):
+        valid_png = img_dir / "a.png"
+        valid_png.write_bytes(png(64, 64))
+        valid_jpg = img_dir / "a.jpg"
+        subprocess.run(["sips", "-s", "format", "jpeg", str(valid_png), "--out", str(valid_jpg)],
+                       check=True, capture_output=True)
+        trunc_jpg = img_dir / "trunc.jpg"
+        trunc_jpg.write_bytes(valid_jpg.read_bytes()[:-10])  # past SOF, missing EOI
+        try:
+            images.load_image(trunc_jpg)
+            check(False, "truncated jpg refused")
+        except ValueError as e:
+            check("damaged" in str(e) and "cut off" in str(e), f"truncated jpg rejected: {e}")
+
+    # 14. HTTPException caught in voice.fetch and web.web_search's ollama_search fallback.
+    real_open = voice.urllib.request.urlopen
+    voice.urllib.request.urlopen = lambda *a, **kw: (_ for _ in ()).throw(http.client.IncompleteRead(b"x", 10))
+    try:
+        try:
+            voice.fetch("https://example.com/x", fresh_dir("vfetch") / "x", 10, "0" * 64, "model")
+            check(False, "IncompleteRead -> VoiceError")
+        except voice.VoiceError as e:
+            check("couldn't download" in str(e), str(e))
+    finally:
+        voice.urllib.request.urlopen = real_open
+
+    old_web = (web.OLLAMA_API_KEY, web.ollama_search, web.free_search, sys.stderr)
+    web.OLLAMA_API_KEY = "test-key"
+    web.ollama_search = lambda q, n: (_ for _ in ()).throw(http.client.IncompleteRead(b"x", 10))
+    web.free_search = lambda q, n: [{"title": "DDG", "url": "https://example.com", "snippet": "ok"}]
+    sys.stderr = io.StringIO()
+    try:
+        check("1. DDG" in web.web_search("test"), "web_search falls back on IncompleteRead")
+    finally:
+        web.OLLAMA_API_KEY, web.ollama_search, web.free_search, sys.stderr = old_web
+
+    # 15. tests/replay.py accepts --think high and --think max.
+    res = subprocess.run([PYTHON, "-I", str(HERE / "replay.py"), "--help"], capture_output=True, text=True, timeout=30)
+    check("high" in res.stdout and "max" in res.stdout, f"replay.py --think choices: {res.stdout}")
 
 
 # --- Runner ---------------------------------------------------------------------------------------
