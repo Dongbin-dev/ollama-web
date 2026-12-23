@@ -265,7 +265,7 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
 ## Setup, Emacs, tests
 
 - `./pack.sh` packs the project for another Mac (`~/Desktop/ollama-web.tgz`), and `./install.sh` sets up a
-  new Mac: Homebrew, the Ollama app, Python 3.10+, the model, a browser for web pages (Playwright's
+  new Mac: Homebrew, the Ollama app, Python 3.11+, the model, a browser for web pages (Playwright's
   Chromium), the GitHub CLI, Graphviz for diagrams, voice (`voice.py setup`: the speech model,
   the microphone app and the voices for reading aloud), the `ollama-web` alias, and `M-x ollama-web` in Emacs's `init.el`; it says where to get
   Claude Code (for `/claude`) when neither `claude` nor `ai-sandbox` is there

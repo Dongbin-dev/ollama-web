@@ -1110,9 +1110,11 @@ def thinking_default_keys_and_saved_level():
           f"on names the model's own default level (high here, as qwen4 shows): {said_on[-400:]}")
     check("[thinking xhigh, for this chat" in said_on, f"Shift+→ from on goes on from its level: {said_on[-400:]}")
     orders = [o.Chat.think_order(types.SimpleNamespace(levels=levels, default_level=default)) for levels, default in
-              (([False, "low", "medium", "xhigh"], "medium"), (None, None), ([False, True], None))]
-    check(orders == [["off", "auto", "low", "medium", "xhigh"], ["off", "auto", "on"], ["off", "auto", "on"]],
-          f"each model's own levels, or on: {orders}")
+              (([False, "low", "medium", "xhigh"], "medium"), (None, None), ([False, True], None),
+               ([False, "off", "low", "high", "xhigh"], "high"), (["low", "medium", "high", "xhigh"], "xhigh"))]
+    check(orders == [["off", "auto", "low", "medium", "xhigh"], ["off", "auto", "on"], ["off", "auto", "on"],
+                     ["off", "auto", "low", "high", "xhigh"], ["off", "auto", "low", "medium", "high", "xhigh"]],
+          f"each model's own levels (qwen4's off once; Glimmer 1.5 without off), or on: {orders}")
 
     with contextlib.redirect_stdout(io.StringIO()) as said:
         levels = [o.Chat._level(types.SimpleNamespace(levels=None), "xhigh", "old:7b"),

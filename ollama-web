@@ -2,19 +2,22 @@
 # Runs ollama_web.py with this project's virtualenv, creating it on first use and
 # installing requirements.txt again whenever it changes, with the browser for web pages.
 dir=$(dirname "$(realpath "$0")")
-# A .venv cut off while it was made (no pip), or whose Python Homebrew has since removed, is made again.
-if ! "$dir/.venv/bin/python" -c 'import sys' >/dev/null 2>&1 || [ ! -x "$dir/.venv/bin/pip" ]; then
-  # The packages need Python 3.10+, and macOS's own python3 is 3.9: take the newest one found.
+# A .venv cut off while it was made (no pip), whose Python Homebrew has since removed, or made with a Python
+# older than 3.11, is made again.
+if ! "$dir/.venv/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1 ||
+   [ ! -x "$dir/.venv/bin/pip" ]; then
+  # ollama_web.py needs Python 3.11+ (asyncio.timeout, ExceptionGroup), and macOS's own python3 is 3.9: take the
+  # newest one found.
   python=""
-  for candidate in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
+  for candidate in python3.14 python3.13 python3.12 python3.11 python3; do
     if command -v "$candidate" >/dev/null 2>&1 &&
-       "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+       "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
       python=$candidate
       break
     fi
   done
   if [ -z "$python" ]; then
-    echo "ollama-web needs Python 3.10 or newer (macOS's own python3 is 3.9): brew install python" >&2
+    echo "ollama-web needs Python 3.11 or newer (macOS's own python3 is 3.9): brew install python" >&2
     exit 1
   fi
   if [ -e "$dir/.venv" ]; then rm -rf "$dir/.venv"; fi

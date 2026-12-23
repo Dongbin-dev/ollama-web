@@ -1,5 +1,5 @@
 #!/bin/sh
-# Sets up ollama-web on a Mac: Homebrew, the Ollama app, Python 3.10+, the model, the `ollama-web` alias, voice
+# Sets up ollama-web on a Mac: Homebrew, the Ollama app, Python 3.11+, the model, the `ollama-web` alias, voice
 # input (the speech model and the microphone app), and Emacs (M-x ollama-web). See MANUAL.md.
 # Safe to run again: each step is skipped when it's already done.
 #
@@ -60,12 +60,12 @@ if [ -d /Applications/Ollama.app ]; then echo "Ollama app: already installed"
 else run brew install --cask ollama-app; fi
 
 python_ok() {
-  for p in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
-    command -v "$p" >/dev/null 2>&1 && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null && return 0
+  for p in python3.14 python3.13 python3.12 python3.11 python3; do
+    command -v "$p" >/dev/null 2>&1 && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null && return 0
   done
   return 1
 }
-if python_ok; then echo "Python 3.10+: already installed"
+if python_ok; then echo "Python 3.11+: already installed"
 else run brew install python; fi
 
 if ! curl -s -m 2 http://127.0.0.1:11434/api/version >/dev/null; then

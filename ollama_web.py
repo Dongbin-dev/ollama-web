@@ -2292,8 +2292,9 @@ class Chat:
 
     def think_order(self):
         """What Shift+←/→ step through, from fastest to most careful (like Claude Code's effort keys): off, auto,
-        then the model's own levels (Glimmer 1.5: low, medium, high, xhigh), or on if Ollama doesn't list them."""
-        named = [level for level in self.levels or [] if isinstance(level, str)]
+        then the model's own levels (Glimmer 1.5: low, medium, high, xhigh), or on if Ollama doesn't list them.
+        Ollama lists qwen4's off as both False and "off": off is first here, and only there."""
+        named = [level for level in self.levels or [] if isinstance(level, str) and level != "off"]
         return ["off", "auto", *(named if self.default_level in named else ["on"])]
 
     def set_think(self, level):
