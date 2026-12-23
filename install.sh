@@ -3,7 +3,8 @@
 # input (the speech model and the microphone app), and Emacs (M-x ollama-web). See MANUAL.md.
 # Safe to run again: each step is skipped when it's already done.
 #
-#   ./install.sh               # default model: qwen4:35b-a3b-nvfp4 on Apple silicon, qwen4:35b-a3b elsewhere
+#   ./install.sh               # default model: muse-glimmer-1.5:30b-nvfp4 on Apple silicon,
+#                              # muse-glimmer-1.5:30b elsewhere
 #   ./install.sh MODEL         # e.g. qwen3.5:9b on a 16 GB laptop
 #   ./install.sh --dry-run     # only print what it would do
 set -e
@@ -15,15 +16,20 @@ run() { echo "+ $*" >&2; [ -n "$dry" ] || "$@"; }
 if [ -n "$1" ]; then
   model=$1
 elif [ "$(uname -m)" = "arm64" ]; then
-  model=qwen4:35b-a3b-nvfp4  # MLX build: faster on Apple silicon
+  model=muse-glimmer-1.5:30b-nvfp4  # MLX build: faster on Apple silicon
 else
-  model=qwen4:35b-a3b
+  model=muse-glimmer-1.5:30b
 fi
 ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 case "$model" in
+  muse-glimmer-1.5:30b*) if [ "$ram_gb" -lt 32 ]; then
+    echo "This Mac has ${ram_gb} GB of memory; the Muse Glimmer 1.5 model needs about 32 GB. Pass a smaller model,"
+    echo "e.g. ./install.sh qwen3.5:9b (16 GB) or ./install.sh qwen3.5:4b (8 GB)."
+    exit 1
+  fi ;;
   qwen4:35b*) if [ "$ram_gb" -lt 48 ]; then
     echo "This Mac has ${ram_gb} GB of memory; the Qwen4 35B model needs about 48 GB. Pass a smaller model,"
-    echo "e.g. ./install.sh qwen3.8:27b-mlx (32 GB), ./install.sh qwen3.5:9b (16 GB) or ./install.sh qwen3.5:4b (8 GB)."
+    echo "e.g. ./install.sh (Glimmer 1.5, 32 GB), ./install.sh qwen3.5:9b (16 GB) or ./install.sh qwen3.5:4b (8 GB)."
     exit 1
   fi ;;
   qwen3.8:27b*) if [ "$ram_gb" -lt 32 ]; then
@@ -75,7 +81,7 @@ fi
 
 ollama=$(command -v ollama || echo /Applications/Ollama.app/Contents/Resources/ollama)
 if "$ollama" list 2>/dev/null | awk 'NR > 1 {print $1}' | grep -qx "$model"; then echo "$model: already downloaded"
-else run "$ollama" pull "$model"; fi  # ~36 GB for Qwen4 35B, ~18 GB for the 27B models
+else run "$ollama" pull "$model"; fi  # ~19 GB for Muse Glimmer 1.5, ~36 GB for Qwen4 35B, ~18 GB for the 27B models
 
 line="alias ollama-web='$dir/ollama-web'"
 if grep -qs "^alias ollama-web=" "$HOME/.zshrc"; then echo "alias: already in ~/.zshrc"
@@ -146,7 +152,7 @@ if [ -d "$HOME/.emacs.d" ] && ! ls -d "$HOME"/.emacs.d/elpa/vterm-* >/dev/null 2
 fi
 
 # Another model than ollama-web's default: chats start with it, as after /model NAME.
-if [ "$model" != qwen4:35b-a3b-nvfp4 ]; then
+if [ "$model" != muse-glimmer-1.5:30b-nvfp4 ]; then
   run "$dir/.venv/bin/python" -c 'import sys; sys.path.insert(0, sys.argv[1]); import ollama_web
 ollama_web.save_setting("model", sys.argv[2])' "$dir" "$model"
   echo "ollama-web starts with $model (/model NAME in the chat changes it)"

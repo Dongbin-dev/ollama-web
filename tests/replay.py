@@ -1,9 +1,9 @@
 """Replay a saved chat at a chosen point, with today's rules and settings, and check the answer.
 
-A case file, tests/replays/NAME.json, holds one real failure (see the mayax-caret one):
+A case file, tests/replays/NAME.json, holds one real failure (see the lyons-first-spelling one):
 
-    {"chat": "2026-11-19_18-43-08", "upto": 161, "think": true, "context": 131072,
-     "question": "...", "expect": ["all_selected", "run\\.c:28[34]"], "reject": ["WM_TIMER is the cause"]}
+    {"chat": "ddfbe7c9-fda1-41ec-ad21-d2450059b1ab", "upto": 14, "think": "xhigh", "context": 32768,
+     "question": "Sorry, for length, it's l-y-o-n-s.", "expect": ["lyons"], "reject": ["\\blions (galach|gulch)"]}
 
 `context` (default ollama-web's 128k) must hold the kept chat: one that doesn't fit isn't replayed, because
 Ollama would drop its start and the replay would test a different chat.
@@ -15,13 +15,11 @@ chat already holds, so the model answers from the text it has. Each `expect`/`re
 case-insensitive regex; a run prints pass or fail for each, the seconds taken and the prompt/answer
 tokens, writes the answer to scratch/replays/NAME-TIME.md, and exits non-zero if any check fails.
 
-    .venv/bin/python tests/replay.py mayax-caret
-    .venv/bin/python tests/replay.py mayax-caret --think off --host http://127.0.0.1:11434 --chats DIR
-    .venv/bin/python tests/replay.py mayax-caret --model qwen4:35b-a3b-nvfp4  # another model on the same case
     .venv/bin/python tests/replay.py lyons-first-spelling  # the letters the user spelled (l-y-o-n-s), not "Lions"
+    .venv/bin/python tests/replay.py lyons-first-spelling --think off --host http://127.0.0.1:11434 --chats DIR
+    .venv/bin/python tests/replay.py lyons-first-spelling --model qwen4:35b-a3b-nvfp4  # another model than the default
 
-This uses the real model and takes minutes per run (the 93k-token mayax-caret replay took 21 minutes
-with thinking).
+This uses the real model and takes minutes per run (a 93k-token replay took 21 minutes with thinking).
 """
 
 import argparse

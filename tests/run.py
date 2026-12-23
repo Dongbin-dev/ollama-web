@@ -220,10 +220,12 @@ def fake_bin():
         for f in bin_dir.iterdir():
             f.chmod(0o755)
     # AI_SANDBOX_ACTIVE=1: run `claude` directly (the fake one), never the real ai-sandbox. Not INSIDE_EMACS, even
-    # when the tests run in a vterm: the chat would ask Emacs to show the tests' pictures.
+    # when the tests run in a vterm: the chat would ask Emacs to show the tests' pictures. Not NO_COLOR (agents'
+    # shells set it): it turns off the live lines and markdown the tests check.
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "AI_SANDBOX_ACTIVE": "1"}
     env.pop("INSIDE_EMACS", None)
     env.pop("OLLAMA_WEB_EMACS", None)
+    env.pop("NO_COLOR", None)
     return env
 
 

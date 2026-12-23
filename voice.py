@@ -45,7 +45,7 @@ MODEL_URL = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{MODEL_N
 MODEL_SIZE = 874_188_075
 MODEL_SHA256 = "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1"
 # Words Whisper would otherwise mishear ("Alima web" for ollama-web); it spells them like this when it hears them.
-VOCABULARY = "ollama-web, Ollama, Qwen, MCP, Emacs, vterm, git, GitHub, README, Python, Claude Code."
+VOCABULARY = "ollama-web, Ollama, Qwen, Glimmer, MCP, Emacs, vterm, git, GitHub, README, Python, Claude Code."
 SAMPLE_RATE = 16000
 QUIET = 0.005  # loudest 50 ms of a recording below this RMS (about -46 dBFS): nothing was said
 # The key that starts recording: F5 (the key with the microphone) or Option+V (Esc, v). Hold it while speaking, or

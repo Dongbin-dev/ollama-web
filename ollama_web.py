@@ -8,7 +8,7 @@ Add "disabled": true to keep a server configured but off, and "inheritEnv": true
 server your full environment instead of the SDK's safe subset. Stdio servers start in the config
 file's directory, so relative paths resolve against it. ${VAR} in args/env/headers expands.
 
-Usage: ollama-web [--model qwen4:35b-a3b-nvfp4] [--think auto|off|on|low|medium|high|xhigh|max] [--keepalive 30m]
+Usage: ollama-web [--model muse-glimmer-1.5:30b-nvfp4] [--think auto|off|on|low|medium|high|xhigh|max] [--keepalive 30m]
                   [--config mcp.json] [--yes | --dangerously-skip-permissions] [--resume [ID]] [--verbose]
                   [prompt]
 """
@@ -81,23 +81,24 @@ CHATS_DIR = DATA_DIR / "chats"  # one JSON file per conversation, for --resume a
 CHAT_ID = re.compile(r"[0-9a-f]{8}[0-9a-f-]{0,28}|\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(-\d+)?")
 NOTES_FILE = HERE / "notes.md"  # the user's notes, read by every new chat (like Claude Code's CLAUDE.md)
 MAX_NOTES_CHARS = 4000
-# The MLX build of Qwen4 35B-A3B: Artificial Analysis's index scores it 25 at xhigh, qwen3.8 27B 20 (2026-12), and
-# on an M4 Pro it reads and writes about twice as fast. It takes 36 GB, so it needs a 48 GB Mac; install.sh
-# suggests qwen3.8:27b-mlx (32 GB) on a smaller one.
-DEFAULT_MODEL = "qwen4:35b-a3b-nvfp4"
-# Ollama defaults to 32k here. qwen4 keeps ~20 KB per token of context (10 full-attention layers x 2 KV heads
-# x 256 x 2 bytes x K+V), so a full 128k chat adds ~2.5 GB (qwen3.8 27B: ~64 KB, ~8 GB); the MLX runner allocates it
-# as the chat grows. 128k holds a big paste or many files; /context
-# changes it.
+# The MLX build of Meta's Muse Glimmer 1.5 30B: Artificial Analysis's index scores it 31 at xhigh, qwen4 35B-A3B 24
+# (2026-12-23), and it writes about a quarter of qwen4's tokens per task. It takes 19 GB (qwen4: 36 GB), so it fits a
+# 32 GB Mac and leaves room for other programs on a 48 GB one. It is dense (qwen4 uses ~3B parameters a token), so
+# on an M4 Pro it reads a chat ~6x slower (~98 tokens/s vs ~650) and writes ~3x slower (~23 vs ~64).
+DEFAULT_MODEL = "muse-glimmer-1.5:30b-nvfp4"
+# Ollama defaults to 32k here. Glimmer keeps ~13 KB per token of context (13 full-attention layers x 2 KV heads
+# x 128 x 2 bytes x K+V; its 39 other layers keep only the last 2,048 tokens), so a full 128k chat adds ~1.7 GB
+# (qwen4: ~20 KB, ~2.5 GB; qwen3.8 27B: ~64 KB, ~8 GB); the MLX runner allocates it as the chat grows. 128k holds a
+# big paste or many files; /context changes it.
 DEFAULT_CONTEXT = 131072
 OLLAMA_HOST = "http://127.0.0.1:11434"
 CONTEXT_WARN = 0.7  # show how full the context is once a conversation fills this share of it
 AUTO_COMPACT = 0.85  # compact automatically past this, leaving room for the next turn's tool results
 # The chat is shortened or compacted once it passes this, whatever the context; with the 128k context that comes at
 # AUTO_COMPACT (~111k) first. It was 32k, because Ollama drops its copy of a chat when memory runs low and then reads
-# it all again (qwen3.8 27B: ~4 minutes at 32k tokens, ~10 at 64k, ~14 at 82k; qwen4 read and answered 98k in ~5).
-# But on qwen4 a long code task then compacted every 2-4 minutes, each summary losing detail, and stopped after 6
-# of them, the limit then (2026-12-10), so the user chose 128k.
+# it all again (qwen3.8 27B: ~4 minutes at 32k tokens, ~10 at 64k, ~14 at 82k; qwen4 read and answered 98k in ~5;
+# Glimmer 1.5 read 97k in ~16.5). But on qwen4 a long code task then compacted every 2-4 minutes, each summary losing
+# detail, and stopped after 6 of them, the limit then (2026-12-10), so the user chose 128k.
 DEFAULT_COMPACT_AT = 131072
 
 
@@ -109,9 +110,10 @@ MAX_ATTACH_CHARS = 40000  # ~10k tokens of a PDF named in a message, or of piped
 CONNECT_TIMEOUT = 60  # first `npx -y` / `uvx` run of a server downloads it
 TOOL_TIMEOUT = 660  # covers run_command's 600s maximum
 # Ollama sends nothing while it reads the prompt: a 74.6k-token chat it hadn't cached took qwen3.8 27B over 10
-# minutes (~95 tokens/s, slower as the chat grows), so a 128k one can take ~30. Ctrl-C stops a wait any time.
+# minutes (~95 tokens/s, slower as the chat grows; Glimmer 1.5 reads about as fast), so a 128k one can take ~30.
+# Ctrl-C stops a wait any time.
 MODEL_TIMEOUT = 3600
-MAX_TOOL_RESULT_CHARS = 20000  # ~5k tokens, about 20s of reading for qwen4 on an M4 Pro (40s for qwen3.8 27B)
+MAX_TOOL_RESULT_CHARS = 20000  # ~5k tokens, ~40-60s of reading for Glimmer 1.5 on an M4 Pro (~20s for qwen4)
 MAX_LIVE_LINES = 200  # of a running command's output shown live
 # DIM is grey, not the terminal's faint style: Emacs vterm has no faint, so notes looked like the answer.
 DIM, RESET, GREEN, RED = "\033[38;5;245m", "\033[0m", "\033[32m", "\033[31m"
@@ -1928,16 +1930,17 @@ what such things usually have.
 are, say what was wrong; if not, keep your answer and show why. Don't change an answer only because they objected.
 - Answer exactly what the user asked, briefly. Don't add advice, options or topics they didn't ask for."""
 
-# The model's thinking levels (`ollama show`: qwen4 has low, medium, high, xhigh and max; qwen3.8 low, medium and
-# xhigh): True is its default (qwen4's high, qwen3.8's medium). A level can change the prompt's start (Ollama's
-# renderer for the model decides).
+# The model's thinking levels (`ollama show`: Glimmer 1.5 has low, medium, high and xhigh, and no off, so off thinks
+# about as much as low; qwen4 off, low, high and xhigh; qwen3.8 low, medium and xhigh): True is its default (Glimmer's
+# xhigh, qwen4's high, qwen3.8's medium). A level can change the prompt's start (Ollama's renderer for the model
+# decides).
 THINK_LEVELS = {"off": False, "false": False, "on": True, "true": True, "low": "low", "medium": "medium",
                 "high": "high", "xhigh": "xhigh", "max": "max",
                 "auto": "auto"}  # auto: on at the steps that decide most, see answer() and looks_hard()
 
-# The default when /think hasn't chosen one: Artificial Analysis's index scores qwen4 35B-A3B 25 at xhigh, and
-# qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at low and 10.0 without thinking (2026-12); it has no score for
-# qwen4's max. Every step thinks a lot; only max thinks more.
+# The default when /think hasn't chosen one: Artificial Analysis's index scores Glimmer 1.5 31 at xhigh (its own
+# default and most careful level), qwen4 35B-A3B 24 at xhigh, and qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at
+# low and 10.0 without thinking (2026-12). Every step thinks a lot.
 DEFAULT_THINK = "xhigh"
 
 
@@ -2289,7 +2292,7 @@ class Chat:
 
     def think_order(self):
         """What Shift+←/→ step through, from fastest to most careful (like Claude Code's effort keys): off, auto,
-        then the model's own levels (qwen4: low, medium, high, xhigh, max), or on if Ollama doesn't list them."""
+        then the model's own levels (Glimmer 1.5: low, medium, high, xhigh), or on if Ollama doesn't list them."""
         named = [level for level in self.levels or [] if isinstance(level, str)]
         return ["off", "auto", *(named if self.default_level in named else ["on"])]
 
@@ -2776,7 +2779,7 @@ class Chat:
         print(f"{DIM}[answering again: {shorten(message['content'], 80)}]{RESET}")
         think, auto = self.cfg.think, self.auto_think
         if arg == "think":
-            self.set_think(self.think_order()[-1])  # the most careful level (qwen4: max)
+            self.set_think(self.think_order()[-1])  # the most careful level (xhigh for Glimmer 1.5 and qwen4)
         self.task = {}  # a new try at the request
         try:
             return self._answer(message)
@@ -3475,17 +3478,18 @@ def chat(hub, opts, capabilities, resume=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", help=f"Ollama model for this session (default: what /model chose last, else "
-                                    f"{DEFAULT_MODEL}, the MLX build for Apple silicon; elsewhere use qwen4:35b-a3b). "
+                                    f"{DEFAULT_MODEL}, the MLX build for Apple silicon; elsewhere use "
+                                    "muse-glimmer-1.5:30b). "
                                     "With --resume, the chat's model")
     ap.add_argument("--resume", nargs="?", const=True, metavar="ID",
                     help="Continue the saved chat with this ID (or the first 8 characters of it), or without one your "
                          "most recent chat. /resume in the chat lists them")
     ap.add_argument("--think", choices=list(THINK_LEVELS),
                     help="Thinking for this session: xhigh (the default, or what /think chose last: every step "
-                         "thinks a lot), max (the most, slowest), high, medium, low (the model's own levels; on is its "
-                         "default one, high for qwen4), off (fastest), or auto (for the first step of "
-                         "questions that look hard, before the first file change and at the checks in long tool "
-                         "chains)")
+                         "thinks a lot), max (the most, slowest, if the model has it), high, medium, low (the model's "
+                         "own levels; on is its default one, xhigh for Glimmer 1.5), off (fastest), or auto (for the "
+                         "first step of questions that look hard, before the first file change and at the checks in "
+                         "long tool chains)")
     ap.add_argument("--keepalive", default="30m", help="How long the model stays loaded after a request (default 30m, -1 = forever)")
     ap.add_argument("--config", default=str(HERE / "mcp.json"), help="MCP server config (default: mcp.json next to this script)")
     ap.add_argument("--yes", action="store_true",
@@ -3500,8 +3504,8 @@ def main():
     ap.add_argument("--compact-at", type=int, default=DEFAULT_COMPACT_AT, metavar="TOKENS",
                     help=f"Shorten or compact the chat once it passes this many tokens (default {DEFAULT_COMPACT_AT}, "
                          "the context's size: so when the context is 85%% full; 0 = only then, whatever the context). "
-                         "Lower keeps a re-read short after Ollama drops its copy of the chat (qwen4: ~5 minutes at "
-                         "98k), but compacts long tasks often")
+                         "Lower keeps a re-read short after Ollama drops its copy of the chat (Glimmer 1.5: ~16 "
+                         "minutes at 97k), but compacts long tasks often")
     ap.add_argument("--plain", action="store_true", help="Print answers as written, without Markdown formatting")
     ap.add_argument("--private", action="store_true", help="Don't save this chat or what you type (/private toggles it)")
     ap.add_argument("--notify-after", type=float, default=45, metavar="SECONDS",

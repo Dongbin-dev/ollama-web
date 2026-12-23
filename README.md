@@ -73,9 +73,10 @@ cat error.log | ./ollama-web "why does this fail?"   # piped input is added to t
 ./ollama-web --private         # nothing saved: no chat file, no input history
 ```
 
-The default model is `qwen4:35b-a3b-nvfp4`, the MLX build for Apple silicon; elsewhere use `--model qwen4:35b-a3b`.
-It takes 36 GB, so it needs a 48 GB Mac (`qwen3.8:27b-mlx` fits 32 GB). Artificial Analysis's index scores it 25,
-qwen3.8 27B 20, and on an M4 Pro it reads and writes about twice as fast.
+The default model is Meta's Muse Glimmer 1.5 30B, `muse-glimmer-1.5:30b-nvfp4`, the MLX build for Apple silicon;
+elsewhere use `--model muse-glimmer-1.5:30b`. It takes 19 GB, so it fits a 32 GB Mac. Artificial Analysis's index
+scores it 31, `qwen4:35b-a3b-nvfp4` 24 (36 GB, needs a 48 GB Mac), but on an M4 Pro qwen4 reads a chat about 6
+times as fast and writes about 3 times as fast (it uses ~3B of its parameters a token; Glimmer uses all of them).
 `/model` lists installed models and `/model NAME` switches the chat to one, and later chats start with it
 (kept in `~/.ollama_web/settings.json`); `--model NAME` is for one session, and `--resume` continues with the
 chat's model. What a model can't do (tools, thinking, images) is turned off for it. If Ollama isn't running, the Ollama app is opened; if the model
@@ -126,16 +127,17 @@ isn't installed, startup says so and lists the installed ones.
   The app is needed because a program in a terminal counts as the terminal app, and Emacs.app can't be given
   the microphone. If it hears nothing, check System Settings > Sound > Input; if macOS said no, allow it in
   System Settings > Privacy & Security > Microphone.
-- Thinking is `xhigh` by default: the model thinks a lot at every step (Artificial Analysis's index scores qwen4
-  35B-A3B 25 at xhigh, and qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at low and 10.0 without thinking; it has
-  no score for qwen4's `max`). **Shift+→ / Shift+←** at the prompt give more or less thinking for that chat: off,
-  auto, then the model's own levels (qwen4: low, medium, high, xhigh, max; qwen3.8: low, medium, xhigh).
+- Thinking is `xhigh` by default: the model thinks a lot at every step (Artificial Analysis's index scores Glimmer
+  1.5 31 at xhigh, qwen4 35B-A3B 24 at xhigh, and qwen3.8 27B 20.1 at xhigh, 17.5 at medium, 15.7 at low and 10.0
+  without thinking). **Shift+→ / Shift+←** at the prompt give more or less thinking for that chat: off, auto, then
+  the model's own levels (Glimmer 1.5: low, medium, high, xhigh; qwen4: low, high, xhigh; qwen3.8: low, medium,
+  xhigh). Glimmer 1.5 has no off: off (and auto's steps without thinking) think about as much as low.
   `/think LEVEL` sets it for this chat and later ones (kept in `~/.ollama_web/settings.json`), and `--think LEVEL` for one
-  session; `/think` alone lists the model's levels. `on` is the model's own default level (qwen4: high). A model
+  session; `/think` alone lists the model's levels. `on` is the model's own default level (Glimmer 1.5: xhigh). A model
   without a level (e.g. no max) uses its default one. `auto` thinks for the first step of a message that looks hard
   (errors, code, "why", math, design), and in long tool chains only at the steps that decide most (~2,500 tokens, a
   few minutes in a long chat, each time). `/retry` answers your last message again; `/retry think` does it with the
-  most thinking (qwen4: max).
+  most thinking (xhigh for Glimmer 1.5 and qwen4).
 - The thinking itself isn't shown: a grey `▸ thinking 5s` line while the model thinks becomes
   `▸ thought for 12s` before its answer or tool call. **Ctrl-O** at the prompt shows the last answer's
   thinking, in grey. In `M-x ollama-web` a click on a `▸ thought for` line shows that step's thinking in a
@@ -189,11 +191,12 @@ isn't installed, startup says so and lists the installed ones.
   `instructions/code/Mayax.md` is for `~/code/Mayax`, after the folder's own file. `/notes` lists the files in use.
 
 The context is 128k tokens (Ollama's own default here is 32k). `/context SIZE` (e.g. `/context 256k`) changes it for the chat (Ollama loads the model again with it) and later ones (kept in
-`~/.ollama_web/settings.json`), `--context TOKENS` for one session; `/context` alone shows it. qwen4 needs about
-20 KB of memory per token of context, so a full 128k chat adds ~2.5 GB (qwen3.8 27B: 64 KB, ~8 GB); a longer chat
-also re-reads more slowly when it isn't cached (qwen3.8 27B: ~140 tokens/s at the start, ~85 by 60k tokens, so a
-75k-token chat takes ~13 minutes before the answer starts; qwen4 read and answered a 98k-token one in ~5 minutes;
-ollama-web waits up to an hour for Ollama's first reply). Ollama drops its copy of a chat when memory runs low;
+`~/.ollama_web/settings.json`), `--context TOKENS` for one session; `/context` alone shows it. Glimmer 1.5 needs
+about 13 KB of memory per token of context, so a full 128k chat adds ~1.7 GB (qwen4: 20 KB, ~2.5 GB; qwen3.8 27B:
+64 KB, ~8 GB); a longer chat also re-reads more slowly when it isn't cached (Glimmer 1.5: ~120 tokens/s at the
+start, ~85 by 90k tokens, so a 97k-token chat took ~16.5 minutes before the answer started; qwen3.8 27B: ~13
+minutes for 75k; qwen4 read and answered a 98k-token one in ~5 minutes; ollama-web waits up to an hour for
+Ollama's first reply). Ollama drops its copy of a chat when memory runs low;
 when a step then reads the chat again for a minute or more, a dim line says so. `--compact-at TOKENS` (default
 128k, the context's size; 0 = only near the context's end, whatever its size) keeps a chat under that many tokens:
 lower makes that re-read shorter (qwen3.8 27B: ~4 minutes at 32k, ~10 at 64k, ~14 at 82k), but at 32k a long code
@@ -218,8 +221,8 @@ summary: qwen4 once ended a long task that way while the user was away, its thin
 done); the display may still turn off, and closing the lid still sleeps.
 
 Cutting re-reads the chat from the first cut on (qwen4 on the M4 Pro: 89k tokens in about 2.5 minutes; qwen3.8 27B:
-~5 minutes for 40k); it runs only where compaction would have run, and only when it frees enough room, so a chat
-that is compacted anyway isn't re-read first.
+~5 minutes for 40k; Glimmer 1.5 about as long); it runs only where compaction would have run, and only when it
+frees enough room, so a chat that is compacted anyway isn't re-read first.
 
   For a task of 3 or more steps, the model keeps its plan in a built-in `update_plan` tool (`/tools` lists it):
   it calls it at the start and again as a step starts or finishes, sending the whole list each time. The plan
@@ -286,16 +289,16 @@ and on what evidence, so a long run can't follow a wrong idea unnoticed.
   - Replays: `.venv/bin/python tests/replay.py NAME [--think on|off] [--host URL] [--chats DIR]` asks a saved
     chat a question at a chosen point, with today's rules and settings, and checks the answer against
     `expect`/`reject` regexes, so a change to the rules or to ollama-web can be tried on a real failure
-    instead of guessed. A case is `tests/replays/NAME.json` (see `mayax-caret.json`): the chat and the point
+    instead of guessed. A case is `tests/replays/NAME.json` (see `lyons-first-spelling.json`): the chat and the point
     in it (`upto`, the messages kept), the `context` that holds them (default 128k; a chat that doesn't fit isn't
     replayed, since Ollama would drop its start), the question, and the patterns a right answer must say (and must not).
     The chat is cut at that point, the system prompt and tools are built as a new chat's would, and the
     question is asked with the tools off (it's about what the chat already holds). Each run prints pass or
     fail per pattern, the seconds and the prompt/answer tokens, and writes the answer to
     `scratch/replays/NAME-TIME.md`; it exits non-zero if any check fails. `--think on|off` overrides the
-    case's thinking. This uses the real model and takes minutes per run: the 93k-token mayax-caret replay took
-    21 minutes with thinking, so it isn't part of `tests/run.py`. Run `.venv/bin/python tests/replay.py
-    mayax-caret` when the model is free.
+    case's thinking. This uses the real model and takes minutes per run: a 93k-token replay took 21 minutes
+    with thinking, so it isn't part of `tests/run.py`. Run `.venv/bin/python tests/replay.py
+    lyons-first-spelling` when the model is free.
 
 ## Adding an MCP server
 

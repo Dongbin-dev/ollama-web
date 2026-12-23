@@ -4,8 +4,8 @@ How to install ollama-web and use it day to day. `README.md` has every detail.
 
 ## Install on a new Mac
 
-You need an Apple silicon Mac with 48 GB of memory or more (the model is a 36 GB download). On a 32 GB Mac,
-add ` qwen3.8:27b-mlx` after `install.sh` in step 3 for the smaller model.
+You need an Apple silicon Mac with 32 GB of memory or more (the model is a 19 GB download). On a 16 GB Mac,
+add ` qwen3.5:9b` after `install.sh` in step 3 for a smaller model.
 
 1. On this Mac: `~/code/ollama-web/pack.sh`. It makes `ollama-web.tgz` on your Desktop (about 1 MB).
 2. Copy that file to the new Mac's Downloads folder (AirDrop, or anything else).
@@ -17,7 +17,7 @@ add ` qwen3.8:27b-mlx` after `install.sh` in step 3 for the smaller model.
 
 That's all. `install.sh` installs what is missing, and asks for your password once if it needs Homebrew:
 
-- Homebrew (with Apple's command line tools), the Ollama app, Python, and the model (about 36 GB, the
+- Homebrew (with Apple's command line tools), the Ollama app, Python, and the model (about 19 GB, the
   longest part).
 - The Python packages, a browser for web pages, Graphviz for diagrams, and the GitHub CLI.
 - Voice: the speech model (874 MB) and the small app that records the microphone.
@@ -143,7 +143,7 @@ by itself when it fills 85% of the context (about 111k tokens); `/resume` still 
 | F5 changes the screen brightness or starts Dictation | Turn on "Use F1, F2, etc. keys as standard function keys" in System Settings > Keyboard, or press fn+F5 |
 | The first answer is slow | The model is loading (about 20 s), or a resumed chat is being read. A dim `[reading... 5s]` line shows it's working |
 | A dim line says the chat is being read again | Ollama dropped its copy of the chat to free memory; it takes a few minutes, once |
-| `Ollama isn't running` or a model is missing | ollama-web opens the Ollama app by itself; `ollama pull qwen4:35b-a3b-nvfp4` gets the model |
+| `Ollama isn't running` or a model is missing | ollama-web opens the Ollama app by itself; `ollama pull muse-glimmer-1.5:30b-nvfp4` gets the model |
 | An error in the middle of an answer | It goes on by itself after a short wait (Ctrl-C stops it); after Ctrl-C, say "continue" |
 
 ## Tests
